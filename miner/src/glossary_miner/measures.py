@@ -9,6 +9,7 @@ variants and get measured against each other.
 
 from __future__ import annotations
 
+import re
 from collections import Counter
 from dataclasses import dataclass, field
 
@@ -21,6 +22,19 @@ from .ontology import Ontology, normalize_name
 
 TIER_SOURCE_ANCHORED = "Source-Anchored"
 TIER_OBSERVED = "Observed"  # seen in query history; not a governed definition
+
+_ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2})?)?")
+
+
+def _definition_shape(tree: exp.Expression, dialect: str) -> str:
+    """SQL shape with ISO date/timestamp literals parameterized, so date reruns count as one definition."""
+
+    def _strip_dates(node: exp.Expression) -> exp.Expression:
+        if isinstance(node, exp.Literal) and node.is_string and _ISO_DATE_RE.match(node.this or ""):
+            return exp.Placeholder()
+        return node
+
+    return tree.copy().transform(_strip_dates).sql(dialect=dialect, normalize=True)
 
 
 @dataclass
@@ -102,10 +116,40 @@ def measures_in(tree: exp.Expression, ontology: Ontology) -> list[tuple[str, str
     return out
 
 
+NOISE_ALIASES = frozenset({
+    "n",
+    "c",
+    "cnt",
+    "count",
+    "total",
+    "tot",
+    "sum",
+    "avg",
+    "min",
+    "max",
+    "val",
+    "value",
+    "num",
+    "amt",
+    "amount",
+    "rate",
+    "ratio",
+    "pct",
+    "percent",
+    "x",
+    "y",
+    "res",
+    "result",
+    "metric",
+    "measure",
+})
+
+
 def variants_from_history(
     records: list[HistoryRecord], ontology: Ontology, cohort: Cohort, dialect: str = "snowflake"
 ) -> tuple[list[Variant], list[Unmapped]]:
     found: dict[tuple[str, str], Variant] = {}
+    candidates: dict[str, dict[str, Variant]] = {}
     unmapped: Counter[str] = Counter()
     for r in records:
         try:
@@ -113,21 +157,42 @@ def variants_from_history(
         except sqlglot.errors.ParseError:
             continue
         for alias, term, m in measures_in(tree, ontology):
-            if term is None:
-                unmapped[normalize_name(alias)] += 1
+            norm_alias = normalize_name(alias)
+            if not norm_alias:
                 continue
-            canon = strip_cohort(canonical_alias(m, term), cohort)
-            v = Variant(term=term, tree=canon, dialect=dialect, tier=TIER_OBSERVED)
-            v.aliases[normalize_name(alias)] += 1
+            target_term = term or norm_alias
+            canon = strip_cohort(canonical_alias(m, target_term), cohort)
+            v = Variant(term=target_term, tree=canon, dialect=dialect, tier=TIER_OBSERVED)
+            v.aliases[norm_alias] += 1
             v.runs = 1
             v.roles[r.role_name] += 1
             v.users.add(r.user_name)
             v.query_ids.append(r.query_id)
-            k = (term, v.key)
-            if k in found:
-                found[k].merge(v)
+            if term is not None:
+                k = (term, v.key)
+                if k in found:
+                    found[k].merge(v)
+                else:
+                    found[k] = v
             else:
-                found[k] = v
+                by_key = candidates.setdefault(norm_alias, {})
+                if v.key in by_key:
+                    by_key[v.key].merge(v)
+                else:
+                    by_key[v.key] = v
+
+    for norm_alias, by_key in candidates.items():
+        shapes = {_definition_shape(v.tree, dialect) for v in by_key.values()}
+        if norm_alias not in NOISE_ALIASES and len(shapes) >= 2:
+            for key, v in by_key.items():
+                k = (norm_alias, key)
+                if k in found:
+                    found[k].merge(v)
+                else:
+                    found[k] = v
+        else:
+            unmapped[norm_alias] += sum(v.runs for v in by_key.values())
+
     return list(found.values()), [Unmapped(a, n) for a, n in unmapped.most_common()]
 
 

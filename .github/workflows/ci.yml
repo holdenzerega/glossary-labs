@@ -25,6 +25,7 @@ jobs:
               --history fixtures/pc_warehouse/query_history.jsonl \
               --manifest fixtures/pc_warehouse/dbt/manifest.json \
               --cohort fixtures/pc_warehouse/cohorts/${c}_2026_10.toml \
+              --pack pc \
               --git-sha 4f9c2e1a7b3d --out examples
             rm examples/conflict_report_${c}_2026_10.json
           done

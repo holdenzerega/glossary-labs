@@ -17,6 +17,7 @@ def result(built, manifest_path, ca_cohort_path):
         manifest=str(manifest_path),
         cohort_path=str(ca_cohort_path),
         git_sha="4f9c2e1a7b3d",
+        pack="pc",
     )
 
 

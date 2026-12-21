@@ -99,7 +99,19 @@ class Manifest:
             return base.sql(dialect=self.dialect)
         return self._measure_scalar(name, extra)
 
+    def seed_ontology(self, ontology: Ontology) -> None:
+        """Register dbt metric names and labels so query history matches them without a pack."""
+        for name, (_, metric) in self.metrics.items():
+            label = metric.get("label", "")
+            term = ontology.resolve(name) or (ontology.resolve(label) if label else None) or normalize_name(name)
+            ontology.register(
+                term,
+                aliases=[a for a in (name, label) if a],
+                description=metric.get("description", ""),
+            )
+
     def variants(self, ontology: Ontology, cohort: Cohort, git_sha: str | None = None) -> list[Variant]:
+        self.seed_ontology(ontology)
         out = []
         for name, (uid, metric) in self.metrics.items():
             term = ontology.resolve(name) or ontology.resolve(metric.get("label", "")) or normalize_name(name)
