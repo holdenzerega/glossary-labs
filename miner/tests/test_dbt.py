@@ -14,7 +14,9 @@ def test_compiles_simple_and_ratio_metrics(manifest_path):
 
 
 def test_variants_are_source_anchored_with_sha(manifest_path, ca_cohort_path):
-    vs = Manifest.load(manifest_path).variants(load_ontology(), load_cohort(ca_cohort_path), git_sha="abc123")
+    vs = Manifest.load(manifest_path).variants(
+        load_ontology(pack="pc"), load_cohort(ca_cohort_path), git_sha="abc123"
+    )
     assert {v.term for v in vs} == {
         "active_policy_count", "written_premium", "earned_premium", "incurred_loss", "loss_ratio"
     }

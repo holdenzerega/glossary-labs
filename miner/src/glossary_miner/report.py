@@ -78,6 +78,15 @@ def to_markdown(findings: list[TermFinding], cohort: Cohort, meta: dict[str, Any
         f"and {meta['dbt_metrics']} dbt metrics into {meta['variants']} variants of {len(findings)} terms. "
         f"**{len(conflicts)} terms conflict.**",
         "",
+    ]
+    if meta.get("budget_exhausted"):
+        skipped = meta.get("variants_skipped", 0)
+        L += [
+            f"> **Note:** Query budget exhausted ({meta['queries_run']} of {meta['query_budget']} queries run); "
+            f"{skipped} lower-frequency variant(s) were not measured.",
+            "",
+        ]
+    L += [
         "| Term | Status | Variants | Spread | Reference value |",
         "|---|---|---|---|---|",
     ]

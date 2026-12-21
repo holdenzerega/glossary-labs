@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from collections import defaultdict
 from dataclasses import dataclass, field
+from decimal import Decimal
+import math
 
 from sqlglot import exp
 
@@ -87,6 +89,17 @@ def rel_gap(a: float, b: float) -> float:
     return abs(a - b) / denom if denom else 0.0
 
 
+def _coerce_numeric(val: object) -> tuple[float | None, str | None]:
+    if val is None:
+        return None, "returned NULL on this cohort"
+    if isinstance(val, bool) or not isinstance(val, (int, float, Decimal)):
+        return None, f"non-numeric result ({type(val).__name__})"
+    fval = float(val)
+    if not math.isfinite(fval):
+        return None, f"non-finite numeric result ({fval})"
+    return fval, None
+
+
 def measure_variant(v: Variant, wh: Warehouse, cohort: Cohort) -> Measured:
     tree = apply_cohort(v.tree, cohort, dialect=v.dialect)
     sql = tree.sql(dialect=wh.dialect)
@@ -98,8 +111,8 @@ def measure_variant(v: Variant, wh: Warehouse, cohort: Cohort) -> Measured:
         return Measured(v, None, sql, error=f"{type(e).__name__}: {e}")
     if len(res.rows) != 1 or len(res.rows[0]) != 1:
         return Measured(v, None, sql, error=f"not a single value on this cohort ({len(res.rows)} rows)")
-    val = res.rows[0][0]
-    return Measured(v, None if val is None else float(val), sql, elapsed_ms=res.elapsed_ms)
+    num, err = _coerce_numeric(res.rows[0][0])
+    return Measured(v, num, sql, error=err, elapsed_ms=res.elapsed_ms)
 
 
 _DBT_PREFIXES = ("fct_", "dim_", "stg_", "int_", "mart_")
@@ -197,7 +210,28 @@ def compare_terms(
     findings = []
     # Most-used terms first, so a tight budget is spent where it matters.
     for term, vs in sorted(by_term.items(), key=lambda kv: -sum(v.runs for v in kv[1])):
-        measured = [measure_variant(v, wh, cohort) for v in vs]
+        if wh.budget.exhausted:
+            wh.budget.skipped += len(vs)
+            continue
+        ordered_vs = sorted(vs, key=lambda v: (v.tier != TIER_SOURCE_ANCHORED, -v.runs))
+        measured: list[Measured] = []
+        started = False
+        for v in ordered_vs:
+            if wh.budget.exhausted:
+                wh.budget.skipped += 1
+                sql = apply_cohort(v.tree, cohort, dialect=v.dialect).sql(dialect=wh.dialect)
+                measured.append(Measured(v, None, sql, error="BudgetExceeded: skipped (query budget exhausted)"))
+                continue
+            try:
+                measured.append(measure_variant(v, wh, cohort))
+                started = True
+            except BudgetExceeded as e:
+                wh.budget.exhausted = True
+                wh.budget.skipped += 1
+                sql = apply_cohort(v.tree, cohort, dialect=v.dialect).sql(dialect=wh.dialect)
+                measured.append(Measured(v, None, sql, error=f"BudgetExceeded: {e}"))
+        if not started:
+            continue
         ok = [m for m in measured if m.value is not None]
         errors = [m for m in measured if m.value is None]
         f = TermFinding(

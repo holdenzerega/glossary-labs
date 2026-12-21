@@ -4,7 +4,7 @@
   glossary-miner mine --warehouse duckdb:../fixtures/pc_warehouse/warehouse.duckdb \\
       --history ../fixtures/pc_warehouse/query_history.jsonl \\
       --manifest ../fixtures/pc_warehouse/dbt/manifest.json \\
-      --cohort ../fixtures/pc_warehouse/cohorts/ca_2026_10.toml --out out/
+      --cohort ../fixtures/pc_warehouse/cohorts/ca_2026_10.toml --pack pc --out out/
 """
 
 from __future__ import annotations
@@ -19,7 +19,7 @@ from .compare import DEFAULT_TOLERANCE, compare_terms
 from .dbt import Manifest
 from .history import load_jsonl, top_queries
 from .measures import merge_variants, variants_from_history
-from .ontology import load_ontology
+from .ontology import available_packs, load_ontology
 from .report import to_json, to_markdown
 from .warehouse import CostCaps, open_warehouse
 
@@ -46,19 +46,21 @@ def mine(
     top_n: int = 1000,
     git_sha: str | None = None,
     history_dialect: str = "snowflake",
+    pack: str | None = None,
 ):
     cohort = load_cohort(cohort_path)
-    ont = load_ontology(ontology_path)
+    ont = load_ontology(ontology_path, pack=pack)
     caps = caps or CostCaps()
+    dbt_manifest = Manifest.load(manifest) if manifest else None
+    if dbt_manifest:
+        dbt_manifest.seed_ontology(ont)
     hist_vs, unmapped, n_records, n_fps = [], [], 0, 0
     if history:
         recs = load_jsonl(history)
         kept, counts = top_queries(recs, history_dialect, top_n)
         n_records, n_fps = len(recs), len(counts)
         hist_vs, unmapped = variants_from_history(kept, ont, cohort, history_dialect)
-    dbt_vs = []
-    if manifest:
-        dbt_vs = Manifest.load(manifest).variants(ont, cohort, git_sha=git_sha)
+    dbt_vs = dbt_manifest.variants(ont, cohort, git_sha=git_sha) if dbt_manifest else []
     variants = merge_variants(dbt_vs, hist_vs)
     wh = open_warehouse(warehouse, caps)
     findings = compare_terms(variants, wh, cohort, ont, tolerance)
@@ -66,6 +68,8 @@ def mine(
         "tolerance": tolerance,
         "queries_run": wh.budget.used,
         "query_budget": caps.max_queries,
+        "budget_exhausted": wh.budget.exhausted,
+        "variants_skipped": wh.budget.skipped,
         "timeout_s": caps.timeout_s,
         "max_scanned_bytes": caps.max_scanned_bytes,
         "history_records": n_records,
@@ -73,6 +77,7 @@ def mine(
         "dbt_metrics": len(dbt_vs),
         "variants": len(variants),
         "git_sha": git_sha,
+        "pack": pack,
     }
     return findings, cohort, meta, unmapped
 
@@ -80,7 +85,16 @@ def mine(
 def cmd_mine(a: argparse.Namespace) -> int:
     caps = CostCaps(timeout_s=a.timeout, max_scanned_bytes=a.max_scanned_bytes, max_queries=a.max_queries)
     findings, cohort, meta, unmapped = mine(
-        a.warehouse, a.history, a.manifest, a.cohort, a.ontology, caps, a.tolerance, a.top, a.git_sha
+        a.warehouse,
+        a.history,
+        a.manifest,
+        a.cohort,
+        a.ontology,
+        caps,
+        a.tolerance,
+        a.top,
+        a.git_sha,
+        pack=a.pack,
     )
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
@@ -101,12 +115,14 @@ def main(argv: list[str] | None = None) -> int:
     b.add_argument("--seed", type=int, default=fixture.SEED)
     b.set_defaults(fn=cmd_build_fixture)
 
+    packs = available_packs()
     m = sub.add_parser("mine", help="mine definitions and write a conflict report")
     m.add_argument("--warehouse", required=True, help="duckdb:<path>")
     m.add_argument("--history", help="query history JSONL (ACCOUNT_USAGE.QUERY_HISTORY shape)")
     m.add_argument("--manifest", help="dbt manifest.json")
     m.add_argument("--cohort", required=True, help="cohort TOML")
-    m.add_argument("--ontology", help="ontology TOML (default: bundled P&C seed)")
+    m.add_argument("--pack", choices=packs, help=f"optional starter ontology pack ({', '.join(packs)})")
+    m.add_argument("--ontology", help="custom ontology TOML (can be layered on top of --pack)")
     m.add_argument("--git-sha", help="git SHA of the dbt project, cited on Source-Anchored variants")
     m.add_argument("--tolerance", type=float, default=DEFAULT_TOLERANCE)
     m.add_argument("--top", type=int, default=1000, help="keep the N most frequent query shapes")

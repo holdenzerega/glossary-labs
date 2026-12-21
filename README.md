@@ -1,25 +1,28 @@
 # glossary-labs
 
-A verified context layer for AI agents in P&C insurance: certified definitions,
-metrics and business rules, served to any agent with a receipt that proves which
-definition was used. The build spec is [docs/spec.md](docs/spec.md), exported from
-the [source-of-truth doc](https://claude.ai/artifact/9t5XTPNjgSMPSdfANzUiJ7).
+A verified context layer for any organization running AI agents: certified
+definitions, executable metrics and business rules, served to any agent in under
+20 ms with an offline-verifiable receipt and SQL conformance check. The build
+spec is [docs/spec.md](docs/spec.md) (synced with the
+[source doc](https://claude.ai/artifact/9t5XTPNjgSMPSdfANzUiJ7)).
 
 ## What is here (week 1)
 
-The spec's first move: the **Snowflake and dbt conflict miner**, our Partner 1
-demo, plus the **P&C fixture warehouse** it is built and tested against.
+The spec's first move: the **Snowflake and dbt conflict miner**—which works
+zero-config on any company's dbt project and query history, and ships optional
+starter ontology packs (`--pack fintech`, `--pack pc`, `--pack saas`)—plus a
+deterministic fixture warehouse it is tested against.
 
 ```
-docs/spec.md                 build spec (exported; edit the doc, then re-export)
-miner/                       Python package `glossary-miner` (sqlglot + DuckDB)
-fixtures/pc_warehouse/       deterministic P&C warehouse generator inputs, dbt manifest, cohorts, query history
+docs/spec.md                 build spec (horizontal platform + optional starter packs)
+miner/                       Python package `glossary-miner` (sqlglot + DuckDB + starter packs)
+fixtures/pc_warehouse/       deterministic fixture warehouse generator, dbt manifest, cohorts, query history
 examples/                    conflict reports generated from the fixture (CI checks they are current)
 ```
 
-Planned next, in parallel per the spec: `spec/` (Quint: lifecycle, assurance
-tiers, Cedar authorization, erasure) and `core/` (pure Rust `apply()` over a
-Postgres per-tenant hash-chained log).
+Planned next, in parallel per the spec: `spec/` (Quint: domain-agnostic
+lifecycle, assurance tiers, Cedar authorization, erasure) and `core/` (pure Rust
+`apply()` over a Postgres per-tenant hash-chained log).
 
 ## Quick start
 
@@ -27,37 +30,60 @@ Postgres per-tenant hash-chained log).
 cd miner && pip install -e '.[dev]' && pytest -q && cd ..
 
 glossary-miner build-fixture --out fixtures/pc_warehouse
+
+# 1. Zero-pack mode (any org's warehouse + dbt manifest / query history):
+#    catches the 3 dbt-anchored conflicts (incurred_loss, loss_ratio, written_premium).
 glossary-miner mine \
   --warehouse duckdb:fixtures/pc_warehouse/warehouse.duckdb \
   --history  fixtures/pc_warehouse/query_history.jsonl \
   --manifest fixtures/pc_warehouse/dbt/manifest.json \
   --cohort   fixtures/pc_warehouse/cohorts/ca_2026_10.toml \
   --git-sha 4f9c2e1a7b3d --out out/
+
+# 2. With an optional starter pack (--pack {fintech,pc,saas} and/or --ontology custom.toml):
+#    bridges domain synonyms (active_policies / policies_in_force / pif -> active_policy_count).
+glossary-miner mine \
+  --warehouse duckdb:fixtures/pc_warehouse/warehouse.duckdb \
+  --history  fixtures/pc_warehouse/query_history.jsonl \
+  --manifest fixtures/pc_warehouse/dbt/manifest.json \
+  --cohort   fixtures/pc_warehouse/cohorts/ca_2026_10.toml \
+  --pack pc \
+  --git-sha 4f9c2e1a7b3d --out out/
 ```
 
-Output: [examples/conflict_report_ca_2026_10.md](examples/conflict_report_ca_2026_10.md).
-The headline on the fixture: Underwriting and Claims count active Commercial
-Auto policies 4.2% apart, because Claims filters `status = 'ACTIVE'` and drops
-policies with a pending cancellation.
+Example output (with `--pack pc`): [examples/conflict_report_ca_2026_10.md](examples/conflict_report_ca_2026_10.md).
+Without `--pack pc`, the miner catches 3 conflicts where analysts and dbt share
+a metric name (`incurred_loss`, `loss_ratio`, `written_premium`). Adding
+`--pack pc` catches the 4th headline conflict across team shorthands:
+Underwriting (`active_policies`) and Claims (`policies_in_force`) count active
+Commercial Auto policies 4.2% apart, because Claims filters `status = 'ACTIVE'`
+and drops policies with a pending cancellation.
 
 ## How the miner works
 
 1. **Collect.** Query history in the shape of `SNOWFLAKE.ACCOUNT_USAGE.QUERY_HISTORY`
    (top 1,000 query shapes by frequency; literals are fingerprinted away) and dbt
    semantic-layer metrics from `manifest.json`.
-2. **Extract measures.** sqlglot parses each query (Snowflake dialect). Every
-   aggregate output column whose alias maps to a term in the P&C seed ontology
-   (`pif`, `gwp`, `lr` ...) becomes a single-measure query with GROUP BY, ORDER BY
-   and LIMIT removed. Unknown aggregates are listed as candidate Draft terms.
-3. **Normalize.** Filters on cohort columns (line of business, accounting month)
-   are stripped, so the same query rerun for different months is one variant.
+2. **Extract measures (zero-config + optional packs).** `Manifest` seeds canonical
+   term names and non-colliding labels from dbt automatically, and optional
+   starter packs (`--pack fintech`, `--pack pc`, `--pack saas`, or `--ontology
+   custom.toml`) add cross-team domain synonyms (`tpv` -> `gross_payment_volume`,
+   `pif` -> `active_policy_count`) and required dimensions. sqlglot parses each
+   query; aggregate output columns matching a known term—or unmapped non-noise
+   aliases computed with two or more distinct aggregate formulas/table grains
+   (never filter-only slices or date reruns)—become single-measure queries with
+   GROUP BY, ORDER BY and LIMIT removed. Remaining unknown aggregates are listed
+   as candidate Draft terms.
+3. **Normalize.** Filters on cohort columns (segment/line of business, accounting
+   month) are stripped, so the same query rerun for different months is one variant.
    dbt metrics are **Source-Anchored**, cited by unique_id and git SHA; query
    history is **Observed**. Nothing is auto-approved.
 4. **Measure on a closed cohort.** Each variant is rewritten for one deterministic
-   slice (for example Commercial Auto, October 2026, as of 2026-11-01), predicates
-   injected in every scope, `CURRENT_DATE` pinned, and transpiled to the
-   warehouse dialect. Never random sampling: it breaks joins and drops the
-   hurricane claims that move a loss ratio (see the HO report).
+   slice (for example one closed accounting month and one product line or segment),
+   predicates injected in every scope, `CURRENT_DATE` pinned, and transpiled to
+   the warehouse dialect. Never random sampling: it breaks joins and drops
+   fat-tailed events (large chargebacks, enterprise renewals, or hurricane claims;
+   see the HO report).
 5. **Compare.** Variants more than 0.5% apart are a conflict. The report shows
    each value, who runs it and how often, a structural diff against the
    reference and against the nearest variant (which usually isolates the one

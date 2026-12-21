@@ -1,0 +1,64 @@
+# Fintech, cards and payments starter ontology pack.
+#
+# Optional accelerator (`--pack fintech`): maps common payment and card metric
+# aliases to canonical terms, encodes required dimensions where finance, risk
+# and product definitions legitimately diverge, and labels structural SQL diffs
+# with likely domain causes.
+
+[terms.gross_payment_volume]
+aliases = ["gross_payment_volume", "gpv", "tpv", "total_payment_volume", "gross_volume", "processed_volume"]
+description = "Total dollar volume of payment transactions processed in the period."
+required_dimensions = ["event_basis: settled_at | authorized_at", "environment: live_only | all"]
+
+[terms.net_settled_volume]
+aliases = ["net_settled_volume", "nsv", "settled_volume", "net_payment_volume", "net_volume"]
+description = "Settled payment volume net of refunds, reversals and chargebacks."
+required_dimensions = ["deductions: refunds_and_chargebacks | refunds_only"]
+
+[terms.auth_rate]
+aliases = ["auth_rate", "authorization_rate", "approval_rate", "card_approval_rate"]
+description = "Share of payment authorization attempts approved by the issuer or processor."
+required_dimensions = ["attempt_scope: customer_initiated_only | all_attempts", "retry_handling: deduplicated_intents | raw_attempts"]
+
+[terms.chargeback_rate]
+aliases = ["chargeback_rate", "dispute_rate", "cb_rate", "chargeback_ratio"]
+description = "Disputed or charged-back transactions as a share of settled transactions or volume."
+required_dimensions = ["unit: count_basis | dollar_basis", "cohort_matching: original_txn_period | dispute_received_period"]
+
+[terms.active_card_count]
+aliases = ["active_card_count", "active_cards", "cards_in_force", "transacting_cards"]
+description = "Count of cards considered active in the period."
+required_dimensions = ["activity_definition: transacted_in_period | status_open"]
+
+[terms.take_rate]
+aliases = ["take_rate", "net_take_rate", "gross_take_rate", "effective_fee_rate"]
+description = "Platform fee revenue divided by payment volume."
+required_dimensions = ["fee_basis: gross_fees | net_of_interchange_and_network"]
+
+[[causes]]
+label = "refund or reversal handling"
+pattern = "(?i)refund|reversal|reversed"
+
+[[causes]]
+label = "chargeback or dispute handling"
+pattern = "(?i)chargeback|dispute"
+
+[[causes]]
+label = "test or sandbox filtering"
+pattern = "(?i)is_test|sandbox|test_mode|environment"
+
+[[causes]]
+label = "settlement vs authorization basis"
+pattern = "(?i)settled|captured|authorized|auth_status"
+
+[[causes]]
+label = "interchange and network fee treatment"
+pattern = "(?i)interchange|network_fee|processing_fee"
+
+[[causes]]
+label = "card or account status logic"
+pattern = "(?i)status|frozen|terminated|suspended"
+
+[[causes]]
+label = "retry or duplicate attempt filtering"
+pattern = "(?i)is_retry|attempt_number|customer_initiated"

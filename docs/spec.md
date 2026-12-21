@@ -1,5 +1,5 @@
-> Exported from the source-of-truth Claude Doc on 2026-12-21: https://claude.ai/artifact/9t5XTPNjgSMPSdfANzUiJ7
-> Edit the doc, then re-export here. The architecture diagram lives only in the doc.
+> Exported from the source-of-truth Claude Doc on 2026-12-21: https://claude.ai/artifact/9t5XTPNjgSMPSdfANzUiJ7 (updated in-repo on 2026-12-21 for Day-1 horizontal positioning with optional starter packs).
+> Keep the doc and this file in sync. The architecture diagram lives in the source doc.
 
 # Build spec: verified context layer for AI agents
 
@@ -7,11 +7,11 @@
 
 ## Thesis
 
-We build the context layer P&C insurers trust their AI agents with: certified definitions, metrics and business rules, served to any agent in under 20 ms. Each answer carries a receipt proving which definition was used and whether the agent’s SQL conformed to it.
+We build the verified context layer any organization trusts its AI agents with: certified definitions, executable metrics and business rules, served to any agent in under 20 ms. Each answer carries a receipt proving which definition was used and whether the agent’s SQL conformed to it.
 
 What we know about the incumbent is inference from its public positioning (event-sourced core, formal verification in Quint and TLC, crypto-erasure). We match that where customers pay for it, and spend the rest of our effort on agent accuracy and staleness.
 
-- **Smarter:** definitions are executable and know when they are ambiguous. A metric carries its expression, joins, mandatory filters and required dimensions (accident or calendar year, gross or net of reinsurance). When a question leaves one open, the agent is told to ask or to use the approved default.
+- **Smarter:** definitions are executable and know when they are ambiguous. A metric carries its expression, joins, mandatory filters and required dimensions (for example live vs contracted ARR, settled vs authorized volume, or accident vs calendar year). When a question leaves one open, the agent is told to ask or to use the approved default.
 - **Faster:** one `ground_question` call resolves every term in a question server-side and returns a compact, signed grounding bundle. A draft glossary arrives in one afternoon, labelled as draft, and certification happens in Slack and GitHub where stewards already work.
 - **Better:** every answer carries an assurance tier (Certified, Source-Anchored, Draft) and an offline-verifiable receipt. `verify_sql` checks the agent’s generated SQL against the certified metric and signs the result into the receipt.
 
@@ -30,7 +30,7 @@ Two of us ship v0 in eight weeks, sequenced so the conflict report, our sales de
 
 | Weeks | Build | Done when |
 |---|---|---|
-| 1 to 4 | Snowflake and dbt connectors as Fargate jobs; deterministic miner (dbt manifests, LookML, query history); Claude extractor; Python sqlglot for parsing and transpiling; conflict report on closed cohorts with query cost caps | Report run on Partner 1’s warehouse, with SQL diffs and the size of each disagreement |
+| 1 to 4 | Snowflake and dbt connectors as Fargate jobs; zero-config horizontal miner (dbt manifests, LookML, query history) plus optional starter ontology packs (`fintech`, `pc`, `saas`); Claude extractor; Python sqlglot for parsing and transpiling; conflict report on closed cohorts with query cost caps | Report run on Partner 1’s warehouse, with SQL diffs and the size of each disagreement |
 | 1 to 5, in parallel | Quint spec of lifecycle, assurance tiers, Cedar authorization and erasure; pure Rust `apply()`; Postgres per-tenant hash-chained log; ITF trace replay in CI | 10k replayed traces per PR match the core; invariants pass in Apalache |
 | 4 to 7 | Regional Rust API and streamable-HTTP MCP server (`ground_question`, `lookup_term`, `verify_sql`, `report_gap`); server-side exact, BM25 and brute-force vector search; Merkle-proof receipts; thin HTTP SDKs for Python and TypeScript | p99 under 20 ms in region; a receipt verifies offline with only the checkpoint root |
 | 6 to 8 | Slack approval cards showing the empirical effect of each change; minimal Next.js view for conflicts, history and diffs | A steward certifies 50 terms from Slack in one sitting |
@@ -42,16 +42,17 @@ Two of us ship v0 in eight weeks, sequenced so the conflict report, our sales de
 - Local in-process snapshots: only when a customer needs air-gapped or sub-millisecond non-LLM lookups.
 - FoundationDB, full-system deterministic simulation, a Firecracker fleet: only when Postgres and Fargate stop being enough.
 
-**First move:** the Snowflake and dbt conflict miner. It is the demo that signs Partner 1, it tests our riskiest assumption (that real, measurable definition conflicts exist), and it does not depend on the core. The Quint spec starts the same week, from the lifecycle under Trusted core.
+**First move:** the Snowflake and dbt conflict miner. It is the demo that signs Partner 1, it works zero-config on any org’s dbt project and query history (with optional starter packs for common industry synonyms), it tests our riskiest assumption (that real, measurable definition conflicts exist), and it does not depend on the core. The Quint spec starts the same week, from the lifecycle under Trusted core.
 
-**Dogfooding, adjusted:** our AMS intake product has no Snowflake or dbt. Its need is mapping customer answers to canonical ACORD-aligned fields, so it dogfoods the mapping term type and `ground_question`, not the conflict miner. Partner 1 is the only real test of the miner.
+**Dogfooding, adjusted:** our internal intake product has no Snowflake or dbt. Its need is mapping messy user answers to canonical schema fields, so it dogfoods the mapping term type and `ground_question`, not the conflict miner. Partner 1 is the first live customer warehouse test of the miner.
 
 ## Design review decisions, Dec 21
 
-Holden’s review reshaped the infrastructure plan. Each point, what we now do, and where I still differ:
+Holden’s review reshaped the infrastructure plan and product positioning (horizontal platform from Day 1, with industry starter packs as optional accelerators). Each point, what we now do, and where I still differ:
 
 | Point | Decision | Where I differ |
 |---|---|---|
+| Day-1 positioning | Horizontal verified context layer for any AI-using org; vertical ontologies ship as optional starter packs (`--pack fintech`, `--pack pc`, `--pack saas`), and zero-pack mode works directly from dbt + query history | None. Zero domain assumptions enter `spec/`, `core/`, `miner/` or `serving/`. |
 | In-process SDK latency | Serve from regional API nodes, p99 under 20 ms; SDKs are thin HTTP clients | None. A 5 MB bundle and local query embeddings could not both hold. |
 | Key hierarchy and PII | Scrub and tokenize PII at ingestion; keys per tenant, scope, source and term; log commits to ciphertext hashes | Scrubbing misses some PII, so raw chunks keep per-source keys and a short TTL. Owners are directory ids, so removing a person is a directory delete. |
 | Auto-approve | Replaced by assurance tiers | Source-Anchored can still be wrong or poisoned through a merged dbt PR. Receipts carry the git SHA and PR approver, and sensitive agents get Certified terms only. |
@@ -66,7 +67,7 @@ Holden’s review reshaped the infrastructure plan. Each point, what we now do, 
 
 ## Scope for v1
 
-v1 follows v0 through month 12 with five P&C design partners. Going vertical first gives us a seeded ontology on day one, which a horizontal competitor cannot match.
+v1 follows v0 through month 12 with five design partners across metric-dense, high-accountability organizations (fintech and payments, insurance, healthcare, and B2B SaaS). The platform is horizontal from day one; optional starter packs remove cold-start friction in regulated domains without locking the engine to one industry.
 
 | Area | In v1 | Out of v1 |
 |---|---|---|
@@ -77,7 +78,7 @@ v1 follows v0 through month 12 with five P&C design partners. Going vertical fir
 | Review | Slack and Teams cards, GitHub PR bot; web app for conflicts, lineage diffs, Cedar policy and time travel | Mobile app, workflow builder |
 | Trust | Per-tenant log, Merkle-proof receipts, scoped crypto-erasure, SSO, SCIM, RBAC, audit export | Customer-managed HSM, FedRAMP |
 | Deployment | Multi-tenant SaaS on AWS (us-east, eu-west); single-tenant VPC on the same Postgres stack | On-prem, air-gapped |
-| Vertical pack | P&C starter ontology, bundled free: ACORD-aligned fields, coverage, policy lifecycle, written vs earned premium, paid vs incurred loss, accident vs calendar year | Health, banking until v2 |
+| Starter packs | Optional, bundled free (`--pack`): Fintech & payments (GPV, net settled volume, auth rate, chargebacks, take rate), P&C insurance (ACORD-aligned fields, written vs earned premium, paid vs incurred loss), B2B SaaS (ARR, MRR, NRR, churn); pack-free mode works on any warehouse | Custom regulatory packs (paid add-on) |
 
 ## Architecture
 
@@ -143,16 +144,16 @@ Extraction delivers a draft glossary and a conflict report in one afternoon; cer
 
 **Extraction pipeline** (Python)
 
-1. **Deterministic mining:** dbt metrics, LookML measures, column comments and glossary-shaped tables. Output is Source-Anchored, cited by git SHA or schema version.
+1. **Deterministic mining:** dbt metrics, LookML measures, column comments and glossary-shaped tables seed canonical terms automatically (no starter pack required), and multi-variant query-history aliases self-cluster to surface disagreements out of the box. Optional starter packs (`--pack fintech`, `--pack pc`, `--pack saas`) bridge cross-team shorthand synonyms and suggest domain-specific required dimensions. dbt/LookML output is Source-Anchored, cited by git SHA or schema version.
 2. **LLM proposal:** Claude reads clustered evidence and emits structured Draft proposals (JSON schema enforced) with citations to source spans. No citation, no proposal. Slack, Drive and Confluence only ever produce Drafts.
 3. **Parse and compile:** sqlglot parses each expression, transpiles it per dialect, and checks it with `EXPLAIN` on the warehouse. Failures go back to the model once, then to review.
-4. **Conflict detection:** near-duplicate terms are run on a deterministic closed cohort (for example one closed accounting month and one line of business), never a random sample, so joins stay intact and large losses stay in. Results more than 0.5% apart become a conflict, shown with both SQL texts and the gap.
+4. **Conflict detection:** near-duplicate terms are run on a deterministic closed cohort (for example one closed accounting month and one product line or segment), never a random sample, so joins stay intact and tail events stay in. Results more than 0.5% apart become a conflict, shown with both SQL texts and the gap.
 5. **Cost control:** every query on a customer warehouse runs under a dedicated low-priority role, a timeout (default 60 s) and a scanned-bytes cap the customer sets.
 6. **Routing:** proposals go to the term owner, ranked by blast radius (the queries and agents that use the term). Nothing is approved automatically.
 
 **Evals**
 
-- Gold set per vertical, starting with 400 hand-labelled P&C terms from design partners: definition precision, SQL equivalence on closed cohorts, citation accuracy, required-dimension recall.
+- Gold sets across horizontal SQL/dbt benchmarks and starter packs (starting with 400 hand-labelled terms across design partners in fintech, insurance and SaaS): definition precision, SQL equivalence on closed cohorts, citation accuracy, required-dimension recall.
 - Every model or prompt change runs the suite in CI; no regression above 1 point ships.
 - Every `report_gap`, abstention and steward edit becomes a labelled example.
 
@@ -185,9 +186,9 @@ An auditor needs only the signed checkpoint roots to verify a receipt years late
 
 **Retrieval and scope**
 
-- Exact and alias match first, then BM25, then vectors, fused with reciprocal rank fusion. Exact terms win ties (“loss” vs “loss ratio”).
-- The caller’s identity sets the scope; an agent cannot pick its own. A Commercial Lines term overrides the org default for agents acting for that team.
-- Cedar policy sets a minimum tier per agent role. Underwriting, claims and financial-reporting agents get Certified terms only; anything lower comes back marked not certified.
+- Exact and alias match first, then BM25, then vectors, fused with reciprocal rank fusion. Exact terms win ties (“revenue” vs “net revenue retention”, “loss” vs “loss ratio”).
+- The caller’s identity sets the scope; an agent cannot pick its own. A team-scoped definition (for example Card Risk or Commercial Lines) overrides the org default for agents acting for that team.
+- Cedar policy sets a minimum tier per agent role, configured as policy data per tenant. High-stakes financial or regulated agents (revenue recognition, card risk, underwriting, claims, clinical triage) get Certified terms only; anything lower comes back marked not certified.
 
 ## Security, tenancy and erasure
 
@@ -229,7 +230,7 @@ A wrong definition misleads every agent, whether it was planted or just mistaken
 - Unstructured sources produce Drafts only, and Drafts never satisfy a policy that requires Certified.
 - Certified needs a human signature; high-blast-radius terms need two stewards from different teams.
 - Source-Anchored terms cite the git SHA and PR approver, so a poisoned dbt change traces back to a reviewed merge.
-- Each Slack approval card shows the empirical effect of the change (for example “shifts Q3 loss ratio by +1.2%”), so stewards judge numbers, not prose.
+- Each Slack approval card shows the empirical effect of the change (for example “shifts Q3 net settled volume by -1.8%” or “shifts Q3 loss ratio by +1.2%”), so stewards judge numbers, not prose.
 - Agents propose but never certify, and their proposals are rate-limited per tenant.
 
 **Compliance:** SOC 2 Type I at month 6, Type II at month 12, ISO 27001 after that; GDPR erasure with receipts.
@@ -305,7 +306,7 @@ Two founders build v0 in eight weeks. We grow to 11 people by month 6, reach GA 
 | Founders (2) | Week 1 | Core and Quint spec; conflict miner and extraction |
 | Applied ML engineer with warehouse experience | Month 2 | Extractor, evals, sqlglot work |
 | Rust backend engineer | Month 3 | Serving, receipts, `verify_sql` |
-| Insurance domain lead (former carrier or agency data lead) | Month 3 | P&C ontology, design partners |
+| Analytics & ontology lead (regulated data stacks) | Month 3 | Starter ontology packs, eval gold sets, design partners |
 | Product engineer | Month 4 | Slack, GitHub and web review surfaces |
 | Security engineer who has run a SOC 2 | Month 4 | KMS, erasure, tenancy, audit |
 | Two engineers, a designer, a solutions engineer | Months 5 to 6 | Connectors, web app, partner onboarding |
@@ -323,14 +324,14 @@ The biggest risk is still staleness: definitions change faster than stewards rev
 | Review fatigue | High | Slack and GitHub approvals, blast-radius ranking, empirical diff on every card, Drifted alerts | Median Draft age over 14 days at 3 of 5 partners by month 6 |
 | Few measurable conflicts in real warehouses | Medium | Week-4 conflict report on Partner 1 | Fewer than 5 conflicts that Partner 1 cares about |
 | Platforms bundle it (Snowflake, Databricks, dbt semantic layer, model vendors) | High | Stay warehouse- and agent-neutral; own assurance tiers, receipts and `verify_sql` | A major warehouse ships certified, agent-facing definitions with receipts before our GA |
-| Incumbent head start | Medium | P&C wedge, disambiguation, conformance checks | We lose 3 head-to-head evaluations on quality |
-| Typed metric record too rigid for P&C metrics | Medium | Raw-SQL escape hatch, never Certified without review | Over 30% of partner metrics need it |
+| Incumbent head start | Medium | Executable SQL conformance checks, disambiguation, zero-config conflict report + starter packs | We lose 3 head-to-head evaluations on quality |
+| Typed metric record too rigid for real-world metrics | Medium | Raw-SQL escape hatch, never Certified without review | Over 30% of partner metrics need it |
 | Our queries cost partners money | Medium | Dedicated role, timeouts, byte caps, closed cohorts | A partner turns off query access |
 | Source-Anchored poisoning through dbt | Low | PR approver in every receipt; Certified-only policy for sensitive agents |  |
 
 **Commercial decisions**
 
 - **Pricing:** a platform fee by tier (SaaS or VPC) plus a fee per certified term or active connector. Reads and agent seats are never metered, so no team caches stale definitions to save money.
-- **Insurance pack:** bundled free as the wedge. Paid add-ons are VPC deployment, the audit verifier and custom regulatory packs.
+- **Starter packs:** bundled free (`fintech`, `pc`, `saas`, plus zero-pack mode for any org). Paid add-ons are VPC deployment, the audit verifier and custom regulatory packs.
 - **Review surfaces:** most single-term approvals happen in Slack, Teams and GitHub. The web app handles conflicts, lineage diffs, Cedar policy and audit time travel.
 

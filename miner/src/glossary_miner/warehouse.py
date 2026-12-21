@@ -54,10 +54,13 @@ class QueryResult:
 class Budget:
     caps: CostCaps
     used: int = 0
+    exhausted: bool = False
+    skipped: int = 0
     log: list[dict[str, Any]] = field(default_factory=list)
 
     def charge(self) -> None:
         if self.used >= self.caps.max_queries:
+            self.exhausted = True
             raise BudgetExceeded(f"run budget of {self.caps.max_queries} queries exhausted")
         self.used += 1
 

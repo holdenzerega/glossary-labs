@@ -1,0 +1,50 @@
+# B2B SaaS and subscription starter ontology pack.
+#
+# Optional accelerator (`--pack saas`): maps common recurring-revenue and
+# customer-lifecycle metric aliases to canonical terms, encodes required
+# dimensions, and labels structural SQL diffs with likely causes.
+
+[terms.arr]
+aliases = ["arr", "annual_recurring_revenue", "live_arr", "contracted_arr", "carr"]
+description = "Annualized recurring subscription revenue active as of a date."
+required_dimensions = ["recognition_basis: live_active | contracted_including_unstarted", "discounts: net_of_discounts | list_price"]
+
+[terms.mrr]
+aliases = ["mrr", "monthly_recurring_revenue", "net_mrr"]
+description = "Normalized monthly recurring subscription revenue."
+required_dimensions = ["past_due_handling: include_grace_period | paid_current_only"]
+
+[terms.active_customer_count]
+aliases = ["active_customer_count", "active_customers", "paying_customers", "active_accounts", "customer_count"]
+description = "Count of active paying customer accounts."
+required_dimensions = ["tier_scope: paid_only | include_free_and_trial"]
+
+[terms.net_revenue_retention]
+aliases = ["net_revenue_retention", "nrr", "ndr", "net_dollar_retention"]
+description = "Ending recurring revenue from an existing customer cohort divided by its starting recurring revenue."
+required_dimensions = ["window: trailing_12m | quarterly_annualized"]
+
+[terms.churn_rate]
+aliases = ["churn_rate", "logo_churn", "revenue_churn", "gross_churn_rate"]
+description = "Share of customers or recurring revenue lost in the period."
+required_dimensions = ["unit: dollar_basis | logo_basis"]
+
+[[causes]]
+label = "trial or free-tier inclusion"
+pattern = "(?i)trial|is_free|plan_tier|free_tier"
+
+[[causes]]
+label = "past-due or grace-period status"
+pattern = "(?i)past_due|delinquent|grace|status"
+
+[[causes]]
+label = "one-time vs recurring charge filtering"
+pattern = "(?i)one_time|recurring|usage_based|overage"
+
+[[causes]]
+label = "discount, credit or refund treatment"
+pattern = "(?i)discount|credit|refund"
+
+[[causes]]
+label = "internal or test account exclusion"
+pattern = "(?i)is_internal|is_test|sandbox"
