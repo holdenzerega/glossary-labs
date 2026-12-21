@@ -1,0 +1,62 @@
+# P&C starter ontology, seed for the miner.
+#
+# `aliases` map the column aliases people actually type to one term.
+# `required_dimensions` are the axes on which two correct definitions can
+# legitimately differ. When a conflict is explained by one of these, the fix
+# is a required dimension on the term, not a winner.
+# `causes` are regex hints over the parts of two queries that differ; they
+# label a conflict with a likely reason. They are hints, not proofs.
+
+[terms.active_policy_count]
+aliases = ["active_policies", "active_policy_count", "policies_in_force", "pif", "policy_count_in_force", "in_force_count"]
+description = "Number of policies in force as of a date."
+required_dimensions = []
+
+[terms.written_premium]
+aliases = ["written_premium", "gwp", "gross_written_premium", "direct_written_premium", "dwp"]
+description = "Premium booked on policy transactions in the period."
+required_dimensions = []
+
+[terms.earned_premium]
+aliases = ["earned_premium", "gep", "ep"]
+description = "Premium earned pro rata over the policy term in the period."
+required_dimensions = []
+
+[terms.incurred_loss]
+aliases = ["incurred_loss", "incurred_losses", "losses_incurred", "incurred"]
+description = "Paid loss plus change in case reserves in the period."
+required_dimensions = ["alae: excluded | included"]
+
+[terms.paid_loss]
+aliases = ["paid_loss", "paid_losses", "losses_paid"]
+description = "Loss payments in the period."
+required_dimensions = []
+
+[terms.loss_ratio]
+aliases = ["loss_ratio", "lr", "incurred_loss_ratio", "net_loss_ratio", "gross_loss_ratio", "cy_loss_ratio"]
+description = "Incurred loss divided by earned premium."
+required_dimensions = ["reinsurance: gross | net", "basis: calendar_year | accident_year"]
+
+[[causes]]
+label = "void handling"
+pattern = "(?i)void"
+
+[[causes]]
+label = "reinsurance basis (gross vs net of ceded)"
+pattern = "(?i)ceded"
+
+[[causes]]
+label = "loss basis (paid vs incurred)"
+pattern = "(?i)reserve_change"
+
+[[causes]]
+label = "ALAE included or not"
+pattern = "(?i)alae"
+
+[[causes]]
+label = "premium basis (written vs earned)"
+pattern = "(?i)earned_premium|written_premium"
+
+[[causes]]
+label = "in-force logic (status flag vs effective/expiration/cancellation dates)"
+pattern = "(?i)status|cancellation_date|effective_date|expiration_date"

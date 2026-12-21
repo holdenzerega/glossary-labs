@@ -1,0 +1,40 @@
+# Homeowners, October 2026: includes hurricane HU-2026-ADA (2026-10-09) in Florida.
+# Each table rule lists the columns the cohort owns (existing filters on them are
+# replaced) and the predicate to inject. {t} is the table's alias in the query.
+
+[cohort]
+name = "HO-2026-10"
+as_of = "2026-11-01"          # replaces CURRENT_DATE / CURRENT_TIMESTAMP
+params = { lob = "HO", start = "2026-10-01", end = "2026-11-01" }
+
+[tables.policies]
+columns = ["lob_code"]
+predicate = "{t}.lob_code = '{lob}'"
+
+[tables.premium_transactions]
+columns = ["accounting_date"]
+predicate = "{t}.accounting_date >= CAST('{start}' AS DATE) AND {t}.accounting_date < CAST('{end}' AS DATE)"
+
+[tables.earned_premium]
+columns = ["accounting_month"]
+predicate = "{t}.accounting_month = CAST('{start}' AS DATE)"
+
+[tables.claim_transactions]
+columns = ["txn_date"]
+predicate = "{t}.txn_date >= CAST('{start}' AS DATE) AND {t}.txn_date < CAST('{end}' AS DATE)"
+
+[tables.fct_policies]
+columns = ["lob_code"]
+predicate = "{t}.lob_code = '{lob}'"
+
+[tables.fct_premium_transactions]
+columns = ["lob_code", "accounting_date"]
+predicate = "{t}.lob_code = '{lob}' AND {t}.accounting_date >= CAST('{start}' AS DATE) AND {t}.accounting_date < CAST('{end}' AS DATE)"
+
+[tables.fct_earned_premium]
+columns = ["lob_code", "accounting_month"]
+predicate = "{t}.lob_code = '{lob}' AND {t}.accounting_month = CAST('{start}' AS DATE)"
+
+[tables.fct_claim_transactions]
+columns = ["lob_code", "txn_date"]
+predicate = "{t}.lob_code = '{lob}' AND {t}.txn_date >= CAST('{start}' AS DATE) AND {t}.txn_date < CAST('{end}' AS DATE)"

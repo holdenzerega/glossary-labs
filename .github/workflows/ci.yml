@@ -1,0 +1,31 @@
+name: ci
+on:
+  push:
+    branches: [main]
+  pull_request:
+jobs:
+  miner:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: miner
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -e '.[dev]'
+      - run: pytest -q
+      - name: Example reports are up to date
+        working-directory: .
+        run: |
+          glossary-miner build-fixture --out fixtures/pc_warehouse
+          for c in ca ho; do
+            glossary-miner mine --warehouse duckdb:fixtures/pc_warehouse/warehouse.duckdb \
+              --history fixtures/pc_warehouse/query_history.jsonl \
+              --manifest fixtures/pc_warehouse/dbt/manifest.json \
+              --cohort fixtures/pc_warehouse/cohorts/${c}_2026_10.toml \
+              --git-sha 4f9c2e1a7b3d --out examples
+            rm examples/conflict_report_${c}_2026_10.json
+          done
+          git diff --exit-code examples fixtures/pc_warehouse/query_history.jsonl
