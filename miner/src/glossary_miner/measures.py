@@ -74,6 +74,17 @@ def _date_stripped_shape(tree: exp.Expression, dialect: str) -> str:
     return tree.copy().transform(_strip).sql(dialect=dialect, normalize=True)
 
 
+def _date_literals(tree: exp.Expression) -> tuple[str, ...]:
+    """The date constants `_date_stripped_shape` parameterizes, sorted."""
+    found: set[str] = set()
+    for node in tree.walk():
+        if _is_date_cast_literal(node) or _is_date_part_predicate(node):
+            found.update(lit.this for lit in node.find_all(exp.Literal))
+        elif isinstance(node, exp.Literal) and node.is_string and _DATE_STR_RE.match(node.this or ""):
+            found.add(node.this)
+    return tuple(sorted(found))
+
+
 def _has_unstripped_date_filter(tree: exp.Expression) -> bool:
     """True when a WHERE or JOIN ON clause still pins a hard-coded date after cohort stripping."""
     scopes: list[exp.Expression] = [w.this for w in tree.find_all(exp.Where)]
@@ -212,6 +223,28 @@ NOISE_ALIASES = frozenset({
 })
 
 
+def _collapse_date_reruns(variants: list[Variant], dialect: str) -> list[Variant]:
+    """One variant per date-stripped shape of a term, carrying the usage of all its reruns.
+
+    The variant kept is a query that was actually run. Dates that several shapes ran
+    with are preferred, so two definitions rerun weekly are compared on the same week.
+    """
+    by_shape: dict[str, list[tuple[Variant, tuple[str, ...]]]] = {}
+    for v in variants:
+        by_shape.setdefault(_date_stripped_shape(v.tree, dialect), []).append((v, _date_literals(v.tree)))
+    shapes_with = Counter(dates for group in by_shape.values() for dates in {d for _, d in group})
+    out = []
+    for group in by_shape.values():
+        # Most widely shared dates, then the latest. Runs only break exact ties: ranking
+        # them higher would let each shape pick its own busiest week.
+        best = max(group, key=lambda g: (shapes_with[g[1]], g[1], g[0].runs))[0]
+        for v, _ in group:
+            if v is not best:
+                best.merge(v)
+        out.append(best)
+    return out
+
+
 def variants_from_history(
     records: list[HistoryRecord], ontology: Ontology, cohort: Cohort, dialect: str = "snowflake"
 ) -> tuple[list[Variant], list[Unmapped]]:
@@ -248,17 +281,14 @@ def variants_from_history(
                 else:
                     by_key[v.key] = v
 
-    # Even on anchored terms, drop query templates rerun across multiple unstripped
-    # non-cohort dates so periodic date reruns never split into competing definitions.
-    found: dict[tuple[str, str], Variant] = {}
-    by_anchored_date_shape: dict[tuple[str, str], list[tuple[tuple[str, str], Variant]]] = {}
-    for k, v in anchored_raw.items():
-        dshape = (v.term, _date_stripped_shape(v.tree, dialect))
-        by_anchored_date_shape.setdefault(dshape, []).append((k, v))
-    for items in by_anchored_date_shape.values():
-        if len(items) == 1:
-            k, v = items[0]
-            found[k] = v
+    # On anchored terms, a query template rerun across non-cohort dates is one definition:
+    # keep one run of it, so reruns neither compete with each other nor hide a real conflict.
+    by_term: dict[str, list[Variant]] = {}
+    for v in anchored_raw.values():
+        by_term.setdefault(v.term, []).append(v)
+    found: dict[tuple[str, str], Variant] = {
+        (v.term, v.key): v for vs in by_term.values() for v in _collapse_date_reruns(vs, dialect)
+    }
 
     # For unmapped aliases (pack-free, not in dbt), avoid false conflicts from
     # ad-hoc WHERE slice filters or date reruns: exclude variants with unstripped

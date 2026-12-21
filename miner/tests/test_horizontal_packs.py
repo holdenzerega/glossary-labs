@@ -422,7 +422,55 @@ def test_filter_only_counts_and_date_reruns_do_not_false_conflict(tmp_path):
         cohort_path=str(cohort_path),
         ontology_path=str(ont_path),
     )
-    assert anchored_findings == []
+    assert [(f.term, f.status) for f in anchored_findings] == [("annual_vol", "SINGLE")]
+    assert anchored_findings[0].reference.variant.runs == 10
+
+
+# `d` is not a cohort column, so its dates stay in the mined SQL.
+_BY_WEEK = "FROM (SELECT *, settled_date AS d FROM payment_transactions) t WHERE status = 'SETTLED' AND d >= '{}'"
+
+
+def test_date_reruns_do_not_hide_a_conflict_with_dbt(tmp_path):
+    db_path, cohort_path, manifest_path = _build_fintech_fixture(tmp_path)
+    history_path = _write_history(
+        tmp_path / "history.jsonl",
+        [
+            ("GROWTH", "SELECT SUM(amount) AS net_settled_volume " + _BY_WEEK.format(week), 20)
+            for week in ("2026-10-01", "2026-10-08")
+        ],
+    )
+    findings, *_ = mine(
+        warehouse=f"duckdb:{db_path}",
+        history=str(history_path),
+        manifest=str(manifest_path),
+        cohort_path=str(cohort_path),
+    )
+    assert [(f.term, f.status) for f in findings] == [("net_settled_volume", "CONFLICT")]
+    assert [c.other.variant.runs for c in findings[0].comparisons] == [40]
+
+
+@pytest.mark.parametrize("ops_expr, status", [("SUM(amount - refund_amount)", "CONFLICT"), ("SUM(amount + 0)", "CONSISTENT")])
+def test_definitions_rerun_weekly_are_compared_on_the_same_week(tmp_path, ops_expr, status):
+    db_path, cohort_path, _ = _build_fintech_fixture(tmp_path)
+    history_path = _write_history(
+        tmp_path / "history.jsonl",
+        [
+            # Each team's busiest or latest week differs; 2026-10-01 is the one they share.
+            ("FINANCE", "SELECT SUM(amount) AS nsv " + _BY_WEEK.format("2026-10-01"), 2),
+            ("FINANCE", "SELECT SUM(amount) AS nsv " + _BY_WEEK.format("2026-10-08"), 9),
+            ("OPS", f"SELECT {ops_expr} AS nsv " + _BY_WEEK.format("2026-10-01"), 2),
+            ("OPS", f"SELECT {ops_expr} AS nsv " + _BY_WEEK.format("2026-10-15"), 9),
+        ],
+    )
+    findings, _, meta, _ = mine(
+        warehouse=f"duckdb:{db_path}",
+        history=str(history_path),
+        manifest=None,
+        cohort_path=str(cohort_path),
+        pack="fintech",
+    )
+    assert meta["variants"] == 2
+    assert [(f.term, f.status) for f in findings] == [("net_settled_volume", status)]
 
 
 def test_dbt_metric_labels_do_not_merge_distinct_metrics(tmp_path):
