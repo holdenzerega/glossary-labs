@@ -29,9 +29,19 @@ lifecycle, assurance tiers, Cedar authorization, erasure) and `core/` (pure Rust
 ```bash
 cd miner && pip install -e '.[dev]' && pytest -q && cd ..
 
-# Run zero-config on any warehouse + dbt manifest / query history (no pack needed),
-# or pass --pack {fintech,pc,saas} (and/or --ontology custom.toml) for domain synonyms:
 glossary-miner build-fixture --out fixtures/pc_warehouse
+
+# 1. Zero-pack mode (any org's warehouse + dbt manifest / query history):
+#    catches the 3 dbt-anchored conflicts (incurred_loss, loss_ratio, written_premium).
+glossary-miner mine \
+  --warehouse duckdb:fixtures/pc_warehouse/warehouse.duckdb \
+  --history  fixtures/pc_warehouse/query_history.jsonl \
+  --manifest fixtures/pc_warehouse/dbt/manifest.json \
+  --cohort   fixtures/pc_warehouse/cohorts/ca_2026_10.toml \
+  --git-sha 4f9c2e1a7b3d --out out/
+
+# 2. With an optional starter pack (--pack {fintech,pc,saas} and/or --ontology custom.toml):
+#    bridges domain synonyms (active_policies / policies_in_force / pif -> active_policy_count).
 glossary-miner mine \
   --warehouse duckdb:fixtures/pc_warehouse/warehouse.duckdb \
   --history  fixtures/pc_warehouse/query_history.jsonl \
@@ -41,10 +51,13 @@ glossary-miner mine \
   --git-sha 4f9c2e1a7b3d --out out/
 ```
 
-Example output (using `--pack pc`): [examples/conflict_report_ca_2026_10.md](examples/conflict_report_ca_2026_10.md).
-The headline on the fixture: Underwriting and Claims count active Commercial
-Auto policies 4.2% apart, because Claims filters `status = 'ACTIVE'` and drops
-policies with a pending cancellation.
+Example output (with `--pack pc`): [examples/conflict_report_ca_2026_10.md](examples/conflict_report_ca_2026_10.md).
+Without `--pack pc`, the miner catches 3 conflicts where analysts and dbt share
+a metric name (`incurred_loss`, `loss_ratio`, `written_premium`). Adding
+`--pack pc` catches the 4th headline conflict across team shorthands:
+Underwriting (`active_policies`) and Claims (`policies_in_force`) count active
+Commercial Auto policies 4.2% apart, because Claims filters `status = 'ACTIVE'`
+and drops policies with a pending cancellation.
 
 ## How the miner works
 
@@ -52,14 +65,15 @@ policies with a pending cancellation.
    (top 1,000 query shapes by frequency; literals are fingerprinted away) and dbt
    semantic-layer metrics from `manifest.json`.
 2. **Extract measures (zero-config + optional packs).** `Manifest` seeds canonical
-   term names and labels from dbt automatically, and optional starter packs
-   (`--pack fintech`, `--pack pc`, `--pack saas`, or `--ontology custom.toml`)
-   add domain synonyms (`tpv` -> `gross_payment_volume`, `arr`, `pif` ->
-   `active_policy_count`) and required dimensions. sqlglot parses each query;
-   every aggregate output column matching a known term—or any non-noise alias
-   computed in two or more distinct ways across query history—becomes a
-   single-measure query with GROUP BY, ORDER BY and LIMIT removed. Single-shape
-   unknown aggregates are listed as candidate Draft terms.
+   term names and non-colliding labels from dbt automatically, and optional
+   starter packs (`--pack fintech`, `--pack pc`, `--pack saas`, or `--ontology
+   custom.toml`) add cross-team domain synonyms (`tpv` -> `gross_payment_volume`,
+   `pif` -> `active_policy_count`) and required dimensions. sqlglot parses each
+   query; aggregate output columns matching a known term—or unmapped non-noise
+   aliases computed with two or more distinct aggregate formulas/table grains
+   (never filter-only slices or date reruns)—become single-measure queries with
+   GROUP BY, ORDER BY and LIMIT removed. Remaining unknown aggregates are listed
+   as candidate Draft terms.
 3. **Normalize.** Filters on cohort columns (segment/line of business, accounting
    month) are stripped, so the same query rerun for different months is one variant.
    dbt metrics are **Source-Anchored**, cited by unique_id and git SHA; query

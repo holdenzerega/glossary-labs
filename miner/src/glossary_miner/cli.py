@@ -4,7 +4,7 @@
   glossary-miner mine --warehouse duckdb:../fixtures/pc_warehouse/warehouse.duckdb \\
       --history ../fixtures/pc_warehouse/query_history.jsonl \\
       --manifest ../fixtures/pc_warehouse/dbt/manifest.json \\
-      --cohort ../fixtures/pc_warehouse/cohorts/ca_2026_10.toml --out out/
+      --cohort ../fixtures/pc_warehouse/cohorts/ca_2026_10.toml --pack pc --out out/
 """
 
 from __future__ import annotations
@@ -68,6 +68,8 @@ def mine(
         "tolerance": tolerance,
         "queries_run": wh.budget.used,
         "query_budget": caps.max_queries,
+        "budget_exhausted": wh.budget.exhausted,
+        "variants_skipped": wh.budget.skipped,
         "timeout_s": caps.timeout_s,
         "max_scanned_bytes": caps.max_scanned_bytes,
         "history_records": n_records,

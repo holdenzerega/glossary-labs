@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections import Counter
 from pathlib import Path
 from typing import Any
 
@@ -50,6 +51,7 @@ class Manifest:
             for m in sm.get("measures", []):
                 self.measures[m["name"]] = (sm, m)
         self.metrics = {m["name"]: (uid, m) for uid, m in data.get("metrics", {}).items()}
+        self._resolved_by_ont: dict[int, dict[str, tuple[str, list[str]]]] = {}
 
     @classmethod
     def load(cls, path: str | Path) -> "Manifest":
@@ -99,22 +101,63 @@ class Manifest:
             return base.sql(dialect=self.dialect)
         return self._measure_scalar(name, extra)
 
-    def seed_ontology(self, ontology: Ontology) -> None:
-        """Register dbt metric names and labels so query history matches them without a pack."""
+    def _resolve_metric_terms(self, base_map: dict[str, str]) -> dict[str, tuple[str, list[str]]]:
+        metric_names = {normalize_name(name) for name in self.metrics}
+        label_counts = Counter(
+            nl
+            for _, m in self.metrics.values()
+            if (nl := normalize_name(m.get("label", "")))
+        )
+
+        provisional: dict[str, str] = {}
+        safe_labels: dict[str, str | None] = {}
         for name, (_, metric) in self.metrics.items():
-            label = metric.get("label", "")
-            term = ontology.resolve(name) or (ontology.resolve(label) if label else None) or normalize_name(name)
-            ontology.register(
-                term,
-                aliases=[a for a in (name, label) if a],
-                description=metric.get("description", ""),
+            norm_name = normalize_name(name)
+            raw_label = metric.get("label", "")
+            norm_label = normalize_name(raw_label) if raw_label else ""
+            label_is_safe = bool(
+                norm_label
+                and (norm_label == norm_name or norm_label not in metric_names)
+                and label_counts[norm_label] == 1
             )
+            safe_labels[name] = raw_label if label_is_safe else None
+            term = base_map.get(norm_name)
+            if term is None and label_is_safe:
+                term = base_map.get(norm_label)
+            provisional[name] = term or norm_name
+
+        # Two distinct dbt metrics in the same manifest must never collapse into one term.
+        term_counts = Counter(provisional.values())
+        resolved: dict[str, tuple[str, list[str]]] = {}
+        for name in self.metrics:
+            norm_name = normalize_name(name)
+            term = provisional[name] if term_counts[provisional[name]] == 1 else norm_name
+            aliases = [name]
+            if safe_labels[name]:
+                aliases.append(safe_labels[name])
+            resolved[name] = (term, aliases)
+        return resolved
+
+    def seed_ontology(self, ontology: Ontology) -> None:
+        """Register dbt metric names and non-colliding labels so query history matches them without a pack."""
+        key = id(ontology)
+        if key not in self._resolved_by_ont:
+            base_map = dict(ontology.alias_to_term)
+            resolved = self._resolve_metric_terms(base_map)
+            self._resolved_by_ont[key] = resolved
+            for name, (_, metric) in self.metrics.items():
+                term, aliases = resolved[name]
+                norm_name = normalize_name(name)
+                if base_map.get(norm_name) and base_map.get(norm_name) != term:
+                    ontology.alias_to_term[norm_name] = term
+                ontology.register(term, aliases=aliases, description=metric.get("description", ""))
 
     def variants(self, ontology: Ontology, cohort: Cohort, git_sha: str | None = None) -> list[Variant]:
         self.seed_ontology(ontology)
+        resolved = self._resolved_by_ont[id(ontology)]
         out = []
-        for name, (uid, metric) in self.metrics.items():
-            term = ontology.resolve(name) or ontology.resolve(metric.get("label", "")) or normalize_name(name)
+        for name, (uid, _) in self.metrics.items():
+            term, _ = resolved[name]
             tree = sqlglot.parse_one(self.metric_sql(name), read=self.dialect)
             tree = canonical_alias(tree, term)
             v = Variant(

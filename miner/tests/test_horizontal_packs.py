@@ -280,3 +280,211 @@ def test_fintech_pack_cli_bridges_shorthand_synonyms(tmp_path):
     assert by_term["net_settled_volume"]["status"] == "CONFLICT"
     assert "deductions: refunds_and_chargebacks | refunds_only" in by_term["net_settled_volume"]["required_dimensions"]
     assert by_term["gross_payment_volume"]["status"] == "CONFLICT"
+
+
+def test_date_text_and_bool_aggregates_do_not_crash(tmp_path):
+    db_path, cohort_path, _ = _build_fintech_fixture(tmp_path)
+    history_path = _write_history(
+        tmp_path / "history.jsonl",
+        [
+            ("FINANCE", "SELECT MAX(settled_date) AS activity_date FROM payment_transactions", 15),
+            ("OPS", "SELECT MIN(settled_date) AS activity_date FROM payment_transactions", 10),
+            ("FINANCE", "SELECT MAX(status) AS boundary_status FROM payment_transactions", 12),
+            ("OPS", "SELECT MIN(status) AS boundary_status FROM payment_transactions", 8),
+            ("FINANCE", "SELECT BOOL_AND(is_test) AS test_flag FROM payment_transactions", 6),
+            ("OPS", "SELECT BOOL_OR(is_test) AS test_flag FROM payment_transactions", 5),
+        ],
+    )
+    out_dir = tmp_path / "out"
+    rc = cli_main(
+        [
+            "mine",
+            "--warehouse",
+            f"duckdb:{db_path}",
+            "--history",
+            str(history_path),
+            "--cohort",
+            str(cohort_path),
+            "--out",
+            str(out_dir),
+        ]
+    )
+    assert rc == 0
+    md = (out_dir / "conflict_report_pay_2026_10.md").read_text()
+    report = json.loads((out_dir / "conflict_report_pay_2026_10.json").read_text())
+    assert "non-numeric result" in md
+    by_term = {t["term"]: t for t in report["terms"]}
+    for name in ("activity_date", "boundary_status", "test_flag"):
+        assert by_term[name]["status"] == "ERROR"
+        assert all("non-numeric result" in (e["error"] or "") for e in by_term[name]["errors"])
+
+
+def test_budget_overrun_writes_partial_report(built, manifest_path, ca_cohort_path, tmp_path):
+    out_dir = tmp_path / "out"
+    rc = cli_main(
+        [
+            "mine",
+            "--warehouse",
+            f"duckdb:{built / 'warehouse.duckdb'}",
+            "--history",
+            str(built / "query_history.jsonl"),
+            "--manifest",
+            str(manifest_path),
+            "--cohort",
+            str(ca_cohort_path),
+            "--pack",
+            "pc",
+            "--max-queries",
+            "3",
+            "--out",
+            str(out_dir),
+        ]
+    )
+    assert rc == 0
+    md = (out_dir / "conflict_report_ca_2026_10.md").read_text()
+    report = json.loads((out_dir / "conflict_report_ca_2026_10.json").read_text())
+    assert report["meta"]["queries_run"] == 3
+    assert report["meta"]["budget_exhausted"] is True
+    assert report["meta"]["variants_skipped"] == 13
+    assert "Query budget exhausted (3 of 3 queries run); 13 lower-frequency variant(s) were not measured." in md
+    # Highest-run term (`active_policy_count`) was measured first and still caught its conflict.
+    assert [t["term"] for t in report["terms"]] == ["active_policy_count"]
+    assert report["terms"][0]["status"] == "CONFLICT"
+
+
+def test_filter_only_counts_and_date_reruns_do_not_false_conflict(tmp_path):
+    db_path, cohort_path, _ = _build_fintech_fixture(tmp_path)
+    con = duckdb.connect(str(db_path))
+    con.execute("ALTER TABLE payment_transactions ADD COLUMN created_date DATE")
+    con.execute("UPDATE payment_transactions SET created_date = settled_date")
+    con.close()
+
+    history_path = _write_history(
+        tmp_path / "history.jsonl",
+        [
+            # Same COUNT(*) with different WHERE filters -> ad-hoc slices, not competing definitions
+            ("OPS", "SELECT COUNT(*) AS txn_count FROM payment_transactions WHERE status = 'SETTLED'", 20),
+            ("FINANCE", "SELECT COUNT(*) AS txn_count FROM payment_transactions WHERE NOT is_test", 15),
+            ("PRODUCT", "SELECT COUNT(*) AS txn_count FROM payment_transactions", 10),
+            # Same query shape parameterized on string literal
+            ("OPS", "SELECT COUNT(*) AS slice_count FROM payment_transactions WHERE txn_id = 't1'", 8),
+            ("OPS", "SELECT COUNT(*) AS slice_count FROM payment_transactions WHERE txn_id = 't2'", 8),
+            # Reruns differing only by non-cohort dates (DATE '...', string date, YEAR(...))
+            (
+                "FINANCE",
+                "SELECT SUM(amount) AS custom_vol FROM payment_transactions WHERE created_date >= '2026-09-01'",
+                12,
+            ),
+            (
+                "FINANCE",
+                "SELECT SUM(amount) AS custom_vol FROM payment_transactions WHERE created_date >= '2026-10-01'",
+                12,
+            ),
+            (
+                "FINANCE",
+                "SELECT SUM(amount - refund_amount) AS custom_vol FROM payment_transactions "
+                "WHERE created_date >= DATE '2026-10-01'",
+                10,
+            ),
+            (
+                "FINANCE",
+                "SELECT SUM(amount) AS annual_vol FROM payment_transactions WHERE YEAR(created_date) = 2025",
+                5,
+            ),
+            (
+                "FINANCE",
+                "SELECT SUM(amount) AS annual_vol FROM payment_transactions WHERE YEAR(created_date) = 2026",
+                5,
+            ),
+        ],
+    )
+    findings, _, _, unmapped = mine(
+        warehouse=f"duckdb:{db_path}",
+        history=str(history_path),
+        manifest=None,
+        cohort_path=str(cohort_path),
+    )
+    assert findings == []
+    assert {u.alias: u.runs for u in unmapped} == {
+        "txn_count": 45,
+        "custom_vol": 34,
+        "slice_count": 16,
+        "annual_vol": 10,
+    }
+
+    # Even when `annual_vol` is explicitly anchored via --ontology, non-cohort date reruns don't false-conflict.
+    ont_path = tmp_path / "ont.toml"
+    ont_path.write_text("[terms.annual_vol]\naliases = ['annual_vol']\n")
+    anchored_findings, *_ = mine(
+        warehouse=f"duckdb:{db_path}",
+        history=str(history_path),
+        manifest=None,
+        cohort_path=str(cohort_path),
+        ontology_path=str(ont_path),
+    )
+    assert anchored_findings == []
+
+
+def test_dbt_metric_labels_do_not_merge_distinct_metrics(tmp_path):
+    db_path, cohort_path, _ = _build_fintech_fixture(tmp_path)
+    manifest_path = tmp_path / "colliding_manifest.json"
+    manifest_path.write_text(
+        json.dumps(
+            {
+                "metadata": {"adapter_type": "snowflake"},
+                "semantic_models": {
+                    "semantic_model.fintech.payments": {
+                        "name": "payments",
+                        "node_relation": {"relation_name": "payment_transactions"},
+                        "measures": [
+                            {"name": "gross_amt", "agg": "sum", "expr": "amount"},
+                            {
+                                "name": "net_amt",
+                                "agg": "sum",
+                                "expr": "amount - refund_amount - chargeback_amount",
+                            },
+                            {"name": "no_cb_amt", "agg": "sum", "expr": "amount - refund_amount"},
+                        ],
+                    }
+                },
+                "metrics": {
+                    # Label matches another metric's name (`net_settled_volume`)!
+                    "metric.fintech.gross_payment_volume": {
+                        "name": "gross_payment_volume",
+                        "label": "Net Settled Volume",
+                        "type": "simple",
+                        "type_params": {"measure": "gross_amt"},
+                    },
+                    "metric.fintech.net_settled_volume": {
+                        "name": "net_settled_volume",
+                        "label": "Net Settled Volume",
+                        "type": "simple",
+                        "type_params": {"measure": "net_amt"},
+                    },
+                    # Also test two distinct dbt metrics that a starter pack maps to one alias family (`gpv` + `tpv`)
+                    "metric.fintech.total_payment_volume": {
+                        "name": "total_payment_volume",
+                        "label": "Gross Payment Volume",
+                        "type": "simple",
+                        "type_params": {"measure": "no_cb_amt"},
+                    },
+                },
+            }
+        )
+    )
+
+    for pack in (None, "fintech"):
+        findings, *_ = mine(
+            warehouse=f"duckdb:{db_path}",
+            history=None,
+            manifest=str(manifest_path),
+            cohort_path=str(cohort_path),
+            pack=pack,
+        )
+        assert {f.term for f in findings} == {
+            "gross_payment_volume",
+            "net_settled_volume",
+            "total_payment_volume",
+        }
+        assert all(f.status == "SINGLE" for f in findings)
+

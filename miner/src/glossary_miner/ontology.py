@@ -109,6 +109,6 @@ def load_ontology(path: str | Path | None = None, *, pack: str | None = None) ->
         _merge_toml(ont, raw)
     if path is not None:
         _merge_toml(ont, Path(path).read_text())
-    if pack is None and path is None:
+    if not ont.causes:
         ont.causes = [Cause(label, re.compile(pat)) for label, pat in _UNIVERSAL_CAUSES]
     return ont
