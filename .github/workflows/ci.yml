@@ -30,3 +30,39 @@ jobs:
             rm examples/conflict_report_${c}_2026_10.json
           done
           git diff --exit-code examples fixtures/pc_warehouse/query_history.jsonl
+
+  spec:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - uses: actions/cache@v4
+        with:
+          path: ~/.quint
+          key: quint-0.35.0-${{ runner.os }}
+      - run: npm install -g @informalsystems/quint@0.35.0
+      - name: Typecheck Quint modules
+        run: |
+          quint typecheck spec/glossary_core.qnt
+          quint typecheck spec/glossary_model.qnt
+          quint typecheck spec/glossary_verify.qnt
+          quint typecheck spec/glossary_tests.qnt
+      - name: Deterministic lifecycle and security unit tests
+        run: quint test --backend=rust spec/glossary_tests.qnt
+      - name: 10,000 randomized multi-actor traces and ITF export check
+        run: |
+          quint run spec/glossary_model.qnt --backend=rust --max-samples=10000 --max-steps=20 \
+            --invariants UniqueCertified HumanCertifies DriftBlocksCertified \
+                         AuthorizedTransitions ErasureIsFinal NoResurrection LogMonotonic
+          mkdir -p out/itf
+          quint run spec/glossary_model.qnt --backend=rust --max-samples=10 --n-traces=5 \
+            --max-steps=15 --out-itf='out/itf/trace_{seq}.itf.json' --invariant=AllInvariants
+          test -s out/itf/trace_0.itf.json
+      - name: Exhaustive TLC bounded model check
+        run: quint verify spec/glossary_verify.qnt --backend=tlc --invariant=AllInvariants
