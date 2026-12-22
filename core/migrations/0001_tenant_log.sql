@@ -12,6 +12,11 @@ BEGIN
     IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'glossary_app') THEN
         CREATE ROLE glossary_app NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS;
     END IF;
+    -- Creating a role does not let a non-superuser switch to it (Postgres 16+), so grant that here.
+    -- If the runtime logs in as a different role than the migration, grant it the same way.
+    IF NOT pg_has_role(session_user, 'glossary_app', 'SET') THEN
+        EXECUTE format('GRANT glossary_app TO %I WITH INHERIT FALSE, SET TRUE', session_user);
+    END IF;
 END
 $$;
 
@@ -61,7 +66,8 @@ CREATE INDEX IF NOT EXISTS idx_tenant_log_ver ON tenant_log (tenant_id, ver_id) 
 
 -- 3. Historical Cedar policy bundles keyed by effective log sequence (`effective_from_seq`),
 --    so deterministic replay evaluates each historical log entry under the exact Cedar policy
---    that was in force when that entry was appended.
+--    that was in force when that entry was appended. Sequence 1 holds the tenant's starting
+--    bundle; each later row is written with the `ActivatePolicyBundle` log entry just before it.
 CREATE TABLE IF NOT EXISTS tenant_policy_bundles (
     tenant_id           TEXT        NOT NULL CHECK (btrim(tenant_id) <> ''),
     effective_from_seq  BIGINT      NOT NULL CHECK (effective_from_seq >= 1),
@@ -176,10 +182,12 @@ END;
 $$;
 
 -- 7. Atomic fenced log append + version tier promotion + scoped ciphertext erasure helper.
+--    `p_policy_source` is the bundle an `ActivatePolicyBundle` entry names, in force from `p_seq + 1`.
 --    Distinguishes permanent lease loss (`SQLSTATE 'GF001'`) from active-lease head mismatch
 --    (`SQLSTATE 'GF002'`) so deposed writers step down immediately instead of retrying.
 DROP FUNCTION IF EXISTS append_fenced_tenant_log(TEXT, TEXT, BIGINT, BIGINT, TEXT, BYTEA, BYTEA, JSONB, BIGINT, TEXT, TEXT, TEXT, BYTEA);
 DROP FUNCTION IF EXISTS append_fenced_tenant_log(TEXT, TEXT, BIGINT, BIGINT, TEXT, BYTEA, BYTEA, JSONB, BIGINT, TEXT, TEXT, TEXT, BYTEA, BIGINT, TEXT, TEXT);
+DROP FUNCTION IF EXISTS append_fenced_tenant_log(TEXT, TEXT, BIGINT, BIGINT, TEXT, BYTEA, BYTEA, JSONB, BIGINT, TEXT, TEXT, TEXT, BYTEA, BIGINT, TEXT, TEXT, TEXT, BYTEA);
 CREATE OR REPLACE FUNCTION append_fenced_tenant_log(
     p_tenant_id              TEXT,
     p_writer_id              TEXT,
@@ -196,7 +204,9 @@ CREATE OR REPLACE FUNCTION append_fenced_tenant_log(
     p_encrypted_payload      BYTEA DEFAULT NULL,
     p_promoted_certified_vid BIGINT DEFAULT NULL,
     p_purge_term_id          TEXT DEFAULT NULL,
-    p_purge_source_id        TEXT DEFAULT NULL
+    p_purge_source_id        TEXT DEFAULT NULL,
+    p_policy_source          TEXT DEFAULT NULL,
+    p_policy_sha256          BYTEA DEFAULT NULL
 ) RETURNS VOID
 LANGUAGE plpgsql
 SECURITY INVOKER
@@ -225,7 +235,7 @@ BEGIN
     THEN
         RAISE EXCEPTION 'head_conflict: expected_seq=% actual_head_seq=%',
             p_seq, v_lease.head_seq
-            USING ERRCODE = 'GF002';
+            USING ERRCODE = 'GF002', DETAIL = v_lease.head_seq::TEXT;
     END IF;
 
     INSERT INTO tenant_log (
@@ -235,6 +245,11 @@ BEGIN
         p_tenant_id, p_seq, p_lease_epoch, p_writer_id, p_actor_id,
         p_prev_hash, p_entry_hash, p_body_json, p_ver_id, p_term_id, p_source_id, p_tier, p_encrypted_payload
     );
+
+    IF p_policy_source IS NOT NULL THEN
+        INSERT INTO tenant_policy_bundles (tenant_id, effective_from_seq, policy_source, source_sha256)
+        VALUES (p_tenant_id, p_seq + 1, p_policy_source, p_policy_sha256);
+    END IF;
 
     IF p_promoted_certified_vid IS NOT NULL THEN
         UPDATE tenant_log
@@ -268,57 +283,15 @@ BEGIN
 END;
 $$;
 
--- 8. Fenced historical Cedar policy bundle registration (active from `head_seq + 1` onward).
+-- 8. Policy bundles change only through a logged entry, so the unlogged helper is gone.
 DROP FUNCTION IF EXISTS put_fenced_tenant_policy_bundle(TEXT, TEXT, BIGINT, BIGINT, TEXT, BYTEA);
-CREATE OR REPLACE FUNCTION put_fenced_tenant_policy_bundle(
-    p_tenant_id          TEXT,
-    p_writer_id          TEXT,
-    p_lease_epoch        BIGINT,
-    p_effective_from_seq BIGINT,
-    p_policy_source      TEXT,
-    p_source_sha256      BYTEA
-) RETURNS VOID
-LANGUAGE plpgsql
-SECURITY INVOKER
-AS $$
-DECLARE
-    v_lease tenant_writer_leases%ROWTYPE;
-BEGIN
-    PERFORM pg_advisory_xact_lock(hashtextextended(p_tenant_id, 0));
-
-    SELECT * INTO v_lease
-      FROM tenant_writer_leases
-     WHERE tenant_id = p_tenant_id
-       FOR UPDATE;
-
-    IF NOT FOUND
-       OR v_lease.lease_holder <> p_writer_id
-       OR v_lease.lease_epoch <> p_lease_epoch
-    THEN
-        RAISE EXCEPTION 'writer_deposed: writer=% epoch=%', p_writer_id, p_lease_epoch
-            USING ERRCODE = 'GF001';
-    END IF;
-
-    IF p_effective_from_seq <> v_lease.head_seq + 1 THEN
-        RAISE EXCEPTION 'head_conflict: expected_effective_seq=% actual_next_seq=%',
-            p_effective_from_seq, v_lease.head_seq + 1
-            USING ERRCODE = 'GF002';
-    END IF;
-
-    INSERT INTO tenant_policy_bundles (tenant_id, effective_from_seq, policy_source, source_sha256)
-    VALUES (p_tenant_id, p_effective_from_seq, p_policy_source, p_source_sha256)
-    ON CONFLICT (tenant_id, effective_from_seq) DO UPDATE
-        SET policy_source = EXCLUDED.policy_source,
-            source_sha256 = EXCLUDED.source_sha256,
-            created_at    = now();
-END;
-$$;
 
 -- 9. Privileges for `glossary_app` (never DELETE or TRUNCATE on append-only governance tables).
 REVOKE ALL ON tenant_writer_leases, tenant_log, tenant_log_p0, tenant_log_p1, tenant_log_p2, tenant_log_p3, tenant_policy_bundles, tenant_checkpoints FROM PUBLIC;
-GRANT SELECT, INSERT, UPDATE ON tenant_writer_leases, tenant_log, tenant_log_p0, tenant_log_p1, tenant_log_p2, tenant_log_p3, tenant_policy_bundles, tenant_checkpoints TO glossary_app;
+REVOKE UPDATE ON tenant_policy_bundles FROM glossary_app;
+GRANT SELECT, INSERT, UPDATE ON tenant_writer_leases, tenant_log, tenant_log_p0, tenant_log_p1, tenant_log_p2, tenant_log_p3, tenant_checkpoints TO glossary_app;
+GRANT SELECT, INSERT ON tenant_policy_bundles TO glossary_app;
 GRANT EXECUTE ON FUNCTION acquire_tenant_writer_lease(TEXT, TEXT) TO glossary_app;
-GRANT EXECUTE ON FUNCTION append_fenced_tenant_log(TEXT, TEXT, BIGINT, BIGINT, TEXT, BYTEA, BYTEA, JSONB, BIGINT, TEXT, TEXT, TEXT, BYTEA, BIGINT, TEXT, TEXT) TO glossary_app;
-GRANT EXECUTE ON FUNCTION put_fenced_tenant_policy_bundle(TEXT, TEXT, BIGINT, BIGINT, TEXT, BYTEA) TO glossary_app;
+GRANT EXECUTE ON FUNCTION append_fenced_tenant_log(TEXT, TEXT, BIGINT, BIGINT, TEXT, BYTEA, BYTEA, JSONB, BIGINT, TEXT, TEXT, TEXT, BYTEA, BIGINT, TEXT, TEXT, TEXT, BYTEA) TO glossary_app;
 
 COMMIT;

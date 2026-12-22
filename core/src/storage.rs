@@ -6,10 +6,12 @@ use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 
-use crate::kernel::{ReplayError, acquire_lease, apply_with_engine, replay_log_with_schedule};
+use crate::kernel::{ReplayError, apply_with_engine, replay_log_with_schedule};
 use crate::policy::{CedarEngine, CedarPolicyBundleRecord, CedarPolicySchedule, PolicyError};
 use crate::receipt::SignedCheckpoint;
-use crate::types::{CmdOp, Command, CoreState, Digest, GENESIS_HASH, LogEntry, Rejection, Tier};
+use crate::types::{
+    CmdOp, Command, CoreState, Digest, GENESIS_HASH, LogEntry, PayloadCommitment, Rejection, Tier,
+};
 
 /// Embedded Postgres 17 DDL migration (`core/migrations/0001_tenant_log.sql`).
 pub const POSTGRES_TENANT_LOG_MIGRATION_SQL: &str =
@@ -19,6 +21,7 @@ pub const POSTGRES_TENANT_LOG_MIGRATION_SQL: &str =
 pub const SQLSTATE_WRITER_DEPOSED: &str = "GF001";
 
 /// Custom SQLSTATE raised when the active lease holder presents a stale `head_seq` / `prev_hash`.
+/// Its `DETAIL` is the actual `head_seq`.
 pub const SQLSTATE_HEAD_CONFLICT: &str = "GF002";
 
 /// Tenant-scoped database session context mirroring `SET LOCAL app.current_tenant_id = ...` under RLS.
@@ -92,6 +95,12 @@ pub enum StorageError {
         "encrypted_payload cannot be attached to non-term operation '{action}' (would escape scoped term erasure)"
     )]
     UnattributedPayload { action: &'static str },
+    #[error("transaction kept conflicting with concurrent ones and was rolled back; retry it: {0}")]
+    SerializationConflict(String),
+    #[error(
+        "writer's last append has an unknown outcome or a stale head; call `resync` before writing again"
+    )]
+    ResyncRequired,
     #[error("Cedar policy bundle error: {0}")]
     Policy(String),
     #[error("core command rejected: {0}")]
@@ -109,10 +118,16 @@ impl From<PolicyError> for StorageError {
 }
 
 impl StorageError {
-    /// Returns `true` only for transient optimistic head conflicts under an active lease,
-    /// and `false` for permanently deposed writers (`WriterDeposed`), RLS violations, or core rejections.
+    /// Returns `true` only if the transaction certainly did not commit and repeating the same call
+    /// can succeed. `HeadConflict` is not retryable: the writer's state is behind the log, so it
+    /// needs [`FencedTenantWriter::resync`] first.
     pub const fn is_retryable(&self) -> bool {
-        matches!(self, Self::HeadConflict { .. })
+        matches!(self, Self::SerializationConflict(_))
+    }
+
+    /// Whether, after a failed append, the writer can no longer tell what the log's head is.
+    const fn leaves_head_unknown(&self) -> bool {
+        matches!(self, Self::HeadConflict { .. } | Self::Backend(_))
     }
 }
 
@@ -120,7 +135,7 @@ impl StorageError {
 /// `tenant_policy_bundles`, and `tenant_checkpoints`.
 pub trait TenantLogStore: Send + Sync {
     /// Atomically acquire or bump the monotonic writer lease for `tenant_id` (`acquire_tenant_writer_lease`),
-    /// immediately fencing out any prior writer before the caller reads and replays the log.
+    /// immediately fencing out any prior writer.
     fn acquire_writer_lease(
         &self,
         session: &TenantSession,
@@ -130,6 +145,9 @@ pub trait TenantLogStore: Send + Sync {
 
     /// Atomically check `(writer_id, lease_epoch)` (`WriterDeposed`) and `(prev_hash, seq)` (`HeadConflict`),
     /// append `record`, promote newly certified `ver_id`s to term-key protection, and purge erased ciphertexts.
+    ///
+    /// `policy_bundle` must be present exactly when `record` is an `ActivatePolicyBundle` entry, and is
+    /// stored in the same transaction ([`check_policy_bundle`]).
     fn append_fenced(
         &self,
         session: &TenantSession,
@@ -137,6 +155,7 @@ pub trait TenantLogStore: Send + Sync {
         promoted_certified_vid: Option<i64>,
         purge_term_ciphertext: Option<&str>,
         purge_source_uncertified_ciphertext: Option<&str>,
+        policy_bundle: Option<&CedarPolicyBundleRecord>,
     ) -> Result<(), StorageError>;
 
     /// Read the contiguous hash-chained log for `tenant_id` under RLS.
@@ -145,16 +164,6 @@ pub trait TenantLogStore: Send + Sync {
         session: &TenantSession,
         tenant_id: &str,
     ) -> Result<Vec<PersistedLogRecord>, StorageError>;
-
-    /// Persist a fenced historical Cedar policy bundle taking effect at `bundle.effective_from_seq`.
-    fn put_policy_bundle(
-        &self,
-        session: &TenantSession,
-        tenant_id: &str,
-        writer_id: &str,
-        lease_epoch: i64,
-        bundle: CedarPolicyBundleRecord,
-    ) -> Result<(), StorageError>;
 
     /// Read all historical Cedar policy bundles for `tenant_id` ordered by `effective_from_seq`.
     fn read_policy_bundles(
@@ -180,23 +189,56 @@ pub trait TenantLogStore: Send + Sync {
 
     /// Atomically acquire the monotonic writer lease and read the full `(log, policy_bundles)` snapshot
     /// inside one lock/transaction so no concurrent writer can interleave between lease bump and log read.
+    ///
+    /// If the tenant has no log and no bundles yet, `starting_bundle` is saved as its bundle at
+    /// sequence 1 in the same transaction.
     fn acquire_lease_and_read_snapshot(
         &self,
         session: &TenantSession,
         tenant_id: &str,
         writer_id: &str,
-    ) -> Result<
-        (
-            WriterLease,
-            Vec<PersistedLogRecord>,
-            Vec<CedarPolicyBundleRecord>,
-        ),
-        StorageError,
-    > {
-        let lease = self.acquire_writer_lease(session, tenant_id, writer_id)?;
-        let records = self.read_log(session, tenant_id)?;
-        let bundles = self.read_policy_bundles(session, tenant_id)?;
-        Ok((lease, records, bundles))
+        starting_bundle: &CedarPolicyBundleRecord,
+    ) -> Result<TenantSnapshot, StorageError>;
+
+    /// Read the current lease and the full `(log, policy_bundles)` in one consistent snapshot, without
+    /// touching the lease. `None` if the tenant has never had a writer.
+    fn read_snapshot(
+        &self,
+        session: &TenantSession,
+        tenant_id: &str,
+    ) -> Result<Option<TenantSnapshot>, StorageError>;
+}
+
+/// One consistent view of a tenant's lease, log, and Cedar bundles.
+#[derive(Clone, Debug)]
+pub struct TenantSnapshot {
+    pub lease: WriterLease,
+    pub records: Vec<PersistedLogRecord>,
+    pub policy_bundles: Vec<CedarPolicyBundleRecord>,
+}
+
+/// Check that `bundle` is present exactly when `record` activates one, and is the bundle it names,
+/// in force from the entry after it.
+pub fn check_policy_bundle(
+    record: &PersistedLogRecord,
+    bundle: Option<&CedarPolicyBundleRecord>,
+) -> Result<(), StorageError> {
+    let ok = match (&record.entry.body.op, bundle) {
+        (CmdOp::ActivatePolicyBundle(hash), Some(b)) => {
+            *hash == PayloadCommitment::Sha256(b.source_sha256)
+                && b.effective_from_seq == record.entry.body.seq + 1
+        }
+        (CmdOp::ActivatePolicyBundle(_), None) | (_, Some(_)) => false,
+        (_, None) => true,
+    };
+    if ok {
+        Ok(())
+    } else {
+        Err(StorageError::Policy(format!(
+            "policy bundle does not match log entry {} ({})",
+            record.entry.body.seq,
+            record.entry.body.op.action_name()
+        )))
     }
 }
 
@@ -206,6 +248,32 @@ struct TenantPartition {
     log: Vec<PersistedLogRecord>,
     policy_bundles: BTreeMap<i64, CedarPolicyBundleRecord>,
     checkpoints: BTreeMap<i64, SignedCheckpoint>,
+}
+
+impl TenantPartition {
+    fn bump_lease(&mut self, tenant_id: &str, writer_id: &str) -> WriterLease {
+        let (epoch, head_seq, head_hash) = match &self.lease {
+            None => (0, 0, GENESIS_HASH),
+            Some(cur) => (cur.lease_epoch, cur.head_seq, cur.head_hash),
+        };
+        let next = WriterLease {
+            tenant_id: tenant_id.to_string(),
+            lease_holder: writer_id.to_string(),
+            lease_epoch: epoch + 1,
+            head_seq,
+            head_hash,
+        };
+        self.lease = Some(next.clone());
+        next
+    }
+
+    fn snapshot(&self, lease: WriterLease) -> TenantSnapshot {
+        TenantSnapshot {
+            lease,
+            records: self.log.clone(),
+            policy_bundles: self.policy_bundles.values().cloned().collect(),
+        }
+    }
 }
 
 /// Thread-safe, RLS-enforcing in-memory reference implementation of [`TenantLogStore`].
@@ -251,24 +319,7 @@ impl TenantLogStore for MemoryTenantLogStore {
         Self::enforce_rls(session, tenant_id)?;
         let mut guard = self.partitions.lock().unwrap();
         let part = guard.entry(tenant_id.to_string()).or_default();
-        let next_lease = match &part.lease {
-            None => WriterLease {
-                tenant_id: tenant_id.to_string(),
-                lease_holder: writer_id.to_string(),
-                lease_epoch: 1,
-                head_seq: 0,
-                head_hash: GENESIS_HASH,
-            },
-            Some(cur) => WriterLease {
-                tenant_id: tenant_id.to_string(),
-                lease_holder: writer_id.to_string(),
-                lease_epoch: cur.lease_epoch + 1,
-                head_seq: cur.head_seq,
-                head_hash: cur.head_hash,
-            },
-        };
-        part.lease = Some(next_lease.clone());
-        Ok(next_lease)
+        Ok(part.bump_lease(tenant_id, writer_id))
     }
 
     fn append_fenced(
@@ -278,6 +329,7 @@ impl TenantLogStore for MemoryTenantLogStore {
         promoted_certified_vid: Option<i64>,
         purge_term_ciphertext: Option<&str>,
         purge_source_uncertified_ciphertext: Option<&str>,
+        policy_bundle: Option<&CedarPolicyBundleRecord>,
     ) -> Result<(), StorageError> {
         Self::enforce_rls(session, &record.tenant_id)?;
         if record.encrypted_payload.is_some()
@@ -287,6 +339,7 @@ impl TenantLogStore for MemoryTenantLogStore {
                 action: record.entry.body.op.action_name(),
             });
         }
+        check_policy_bundle(&record, policy_bundle)?;
 
         let mut guard = self.partitions.lock().unwrap();
         let part = guard.entry(record.tenant_id.clone()).or_default();
@@ -319,6 +372,10 @@ impl TenantLogStore for MemoryTenantLogStore {
         lease.head_seq = record.entry.body.seq;
         lease.head_hash = record.entry.entry_hash;
         part.log.push(record);
+        if let Some(bundle) = policy_bundle {
+            part.policy_bundles
+                .insert(bundle.effective_from_seq, bundle.clone());
+        }
 
         if let Some(vid) = promoted_certified_vid {
             for row in &mut part.log {
@@ -359,41 +416,6 @@ impl TenantLogStore for MemoryTenantLogStore {
             .get(tenant_id)
             .map(|p| p.log.clone())
             .unwrap_or_default())
-    }
-
-    fn put_policy_bundle(
-        &self,
-        session: &TenantSession,
-        tenant_id: &str,
-        writer_id: &str,
-        lease_epoch: i64,
-        bundle: CedarPolicyBundleRecord,
-    ) -> Result<(), StorageError> {
-        Self::enforce_rls(session, tenant_id)?;
-        let mut guard = self.partitions.lock().unwrap();
-        let part = guard.entry(tenant_id.to_string()).or_default();
-        let Some(lease) = &part.lease else {
-            return Err(StorageError::WriterDeposed {
-                writer_id: writer_id.to_string(),
-                lease_epoch,
-            });
-        };
-        if lease.lease_holder != writer_id || lease.lease_epoch != lease_epoch {
-            return Err(StorageError::WriterDeposed {
-                writer_id: writer_id.to_string(),
-                lease_epoch,
-            });
-        }
-        if bundle.effective_from_seq != lease.head_seq + 1 {
-            return Err(StorageError::HeadConflict {
-                writer_id: writer_id.to_string(),
-                expected_seq: bundle.effective_from_seq,
-                actual_head_seq: lease.head_seq,
-            });
-        }
-        part.policy_bundles
-            .insert(bundle.effective_from_seq, bundle);
-        Ok(())
     }
 
     fn read_policy_bundles(
@@ -440,37 +462,28 @@ impl TenantLogStore for MemoryTenantLogStore {
         session: &TenantSession,
         tenant_id: &str,
         writer_id: &str,
-    ) -> Result<
-        (
-            WriterLease,
-            Vec<PersistedLogRecord>,
-            Vec<CedarPolicyBundleRecord>,
-        ),
-        StorageError,
-    > {
+        starting_bundle: &CedarPolicyBundleRecord,
+    ) -> Result<TenantSnapshot, StorageError> {
         Self::enforce_rls(session, tenant_id)?;
         let mut guard = self.partitions.lock().unwrap();
         let part = guard.entry(tenant_id.to_string()).or_default();
-        let next_lease = match &part.lease {
-            None => WriterLease {
-                tenant_id: tenant_id.to_string(),
-                lease_holder: writer_id.to_string(),
-                lease_epoch: 1,
-                head_seq: 0,
-                head_hash: GENESIS_HASH,
-            },
-            Some(cur) => WriterLease {
-                tenant_id: tenant_id.to_string(),
-                lease_holder: writer_id.to_string(),
-                lease_epoch: cur.lease_epoch + 1,
-                head_seq: cur.head_seq,
-                head_hash: cur.head_hash,
-            },
-        };
-        part.lease = Some(next_lease.clone());
-        let records = part.log.clone();
-        let bundles = part.policy_bundles.values().cloned().collect();
-        Ok((next_lease, records, bundles))
+        let lease = part.bump_lease(tenant_id, writer_id);
+        if lease.head_seq == 0 && part.policy_bundles.is_empty() {
+            part.policy_bundles.insert(1, starting_bundle.clone());
+        }
+        Ok(part.snapshot(lease))
+    }
+
+    fn read_snapshot(
+        &self,
+        session: &TenantSession,
+        tenant_id: &str,
+    ) -> Result<Option<TenantSnapshot>, StorageError> {
+        Self::enforce_rls(session, tenant_id)?;
+        let guard = self.partitions.lock().unwrap();
+        Ok(guard
+            .get(tenant_id)
+            .and_then(|part| part.lease.clone().map(|lease| part.snapshot(lease))))
     }
 }
 
@@ -479,15 +492,56 @@ pub struct FencedTenantWriter<S: TenantLogStore> {
     tenant_id: String,
     writer_id: String,
     lease_epoch: i64,
+    initial_template: CoreState,
     state: CoreState,
     policy_schedule: CedarPolicySchedule,
+    /// Set when an append failed in a way that leaves the log's head unknown; holds that entry.
+    unresolved: Option<LogEntry>,
     store: S,
+}
+
+/// Replay `snapshot` from `initial_template` under its own historical bundles, and check the result
+/// against the lease's head and the bundle the log puts in force.
+fn rebuild_state(
+    initial_template: &CoreState,
+    snapshot: TenantSnapshot,
+) -> Result<(CoreState, CedarPolicySchedule), StorageError> {
+    let schedule = CedarPolicySchedule::from_records(&snapshot.policy_bundles)?;
+    let mut initial = initial_template.clone();
+    initial.policy.bundle_hash = schedule.engine_at_seq(1).bundle_commitment();
+
+    let entries: Vec<LogEntry> = snapshot.records.into_iter().map(|r| r.entry).collect();
+    let mut state = replay_log_with_schedule(&initial, &entries, &schedule)?;
+
+    // Reject truncated or corrupted logs whose tail does not match the lease head commitment.
+    let lease = snapshot.lease;
+    if state.log_len != lease.head_seq || state.head_hash != lease.head_hash {
+        return Err(StorageError::CorruptOrTruncatedLog {
+            expected_seq: lease.head_seq,
+            actual_seq: state.log_len,
+            expected_hash: lease.head_hash,
+            actual_hash: state.head_hash,
+        });
+    }
+    if !schedule.current_engine().is_in_force(&state.policy) {
+        return Err(ReplayError::PolicyBundleMismatch {
+            seq: state.log_len + 1,
+        }
+        .into());
+    }
+
+    state.lease_holder = lease.lease_holder;
+    state.lease_epoch = lease.lease_epoch;
+    Ok((state, schedule))
 }
 
 impl<S: TenantLogStore> FencedTenantWriter<S> {
     /// Atomically acquire the monotonic writer lease and read `(log, policy_bundles)` in one
     /// fenced snapshot, replay the log under its historical [`CedarPolicySchedule`], and verify
     /// `(log_len, head_hash)` against the lease head commitment.
+    ///
+    /// A new tenant starts under the compiled-in default bundle, which is saved with it, so later
+    /// changes to that default never affect how its log replays.
     pub fn recover_and_acquire(
         tenant_id: impl Into<String>,
         writer_id: impl Into<String>,
@@ -498,39 +552,50 @@ impl<S: TenantLogStore> FencedTenantWriter<S> {
         let writer_id = writer_id.into();
         let session = TenantSession::new(&tenant_id);
 
-        let (lease, records, bundles) =
-            store.acquire_lease_and_read_snapshot(&session, &tenant_id, &writer_id)?;
-        let policy_schedule = CedarPolicySchedule::from_records(&bundles)?;
-
-        let entries: Vec<LogEntry> = records.into_iter().map(|r| r.entry).collect();
-        let mut recovered = replay_log_with_schedule(initial_template, &entries, &policy_schedule)?;
-
-        // Reject truncated or corrupted logs whose tail does not match the lease head commitment.
-        if recovered.log_len != lease.head_seq || recovered.head_hash != lease.head_hash {
-            return Err(StorageError::CorruptOrTruncatedLog {
-                expected_seq: lease.head_seq,
-                actual_seq: recovered.log_len,
-                expected_hash: lease.head_hash,
-                actual_hash: recovered.head_hash,
-            });
-        }
-
-        if recovered.log_len == 0 && lease.lease_epoch == 1 {
-            recovered.lease_holder = writer_id.clone();
-            recovered.lease_epoch = 1;
-        } else {
-            recovered = acquire_lease(&recovered, &writer_id);
-            recovered.lease_epoch = lease.lease_epoch;
-        }
+        let snapshot = store.acquire_lease_and_read_snapshot(
+            &session,
+            &tenant_id,
+            &writer_id,
+            &CedarEngine::global_default().to_record(1),
+        )?;
+        let lease_epoch = snapshot.lease.lease_epoch;
+        let (state, policy_schedule) = rebuild_state(initial_template, snapshot)?;
 
         Ok(Self {
             tenant_id,
             writer_id,
-            lease_epoch: lease.lease_epoch,
-            state: recovered,
+            lease_epoch,
+            initial_template: initial_template.clone(),
+            state,
             policy_schedule,
+            unresolved: None,
             store,
         })
+    }
+
+    /// Rebuild this writer's state from the store after an append whose outcome is unknown.
+    ///
+    /// Returns the entry of that append if it did commit, so the caller knows not to repeat the
+    /// command. Never takes the lease back: fails with `WriterDeposed` if another writer has it.
+    pub fn resync(&mut self) -> Result<Option<LogEntry>, StorageError> {
+        let session = TenantSession::new(&self.tenant_id);
+        let snapshot = self
+            .store
+            .read_snapshot(&session, &self.tenant_id)?
+            .filter(|s| {
+                s.lease.lease_holder == self.writer_id && s.lease.lease_epoch == self.lease_epoch
+            })
+            .ok_or_else(|| StorageError::WriterDeposed {
+                writer_id: self.writer_id.clone(),
+                lease_epoch: self.lease_epoch,
+            })?;
+        let (state, policy_schedule) = rebuild_state(&self.initial_template, snapshot)?;
+        self.state = state;
+        self.policy_schedule = policy_schedule;
+        Ok(self
+            .unresolved
+            .take()
+            .filter(|e| self.state.log_entries.get(&e.body.seq) == Some(e)))
     }
 
     pub fn state(&self) -> &CoreState {
@@ -545,39 +610,43 @@ impl<S: TenantLogStore> FencedTenantWriter<S> {
         self.policy_schedule.current_engine()
     }
 
-    /// Activate a new Cedar policy bundle taking effect at the next log sequence (`log_len + 1`),
-    /// preserving earlier bundles so historical log entries continue to replay cleanly.
+    /// Replace the Cedar bundle, as `actor_id`, through a logged [`CmdOp::ActivatePolicyBundle`].
+    ///
+    /// Only an unrevoked human admin may do this, and the bundle in force must allow it too. The
+    /// new bundle governs every entry after the logged one. Rejects a bundle that would stop
+    /// `actor_id` from activating another, since nobody could then be sure of undoing it.
     pub fn activate_cedar_policy(
         &mut self,
+        actor_id: &str,
         cedar_source: &str,
-    ) -> Result<CedarPolicyBundleRecord, StorageError> {
+    ) -> Result<LogEntry, StorageError> {
         let engine = CedarEngine::from_cedar_str(cedar_source)?;
-        let effective_from_seq = self.state.log_len + 1;
-        let record = CedarPolicyBundleRecord {
-            effective_from_seq,
-            policy_source: engine.policy_source().to_string(),
-            source_sha256: engine.source_hash(),
-        };
-        let session = TenantSession::new(&self.tenant_id);
-        self.store.put_policy_bundle(
-            &session,
-            &self.tenant_id,
-            &self.writer_id,
-            self.lease_epoch,
-            record.clone(),
-        )?;
-        self.policy_schedule
-            .activate_at_seq(effective_from_seq, engine);
-        Ok(record)
+        let op = CmdOp::ActivatePolicyBundle(engine.bundle_commitment());
+        self.submit(actor_id, op, None, Some(engine))
     }
 
     /// Execute `op` as `actor_id` through pure `apply_with_engine()` and atomically persist the fenced log entry.
+    ///
+    /// To replace the Cedar bundle use [`Self::activate_cedar_policy`], which has the bundle itself.
     pub fn execute(
         &mut self,
         actor_id: &str,
         op: CmdOp,
         encrypted_payload: Option<Vec<u8>>,
     ) -> Result<LogEntry, StorageError> {
+        self.submit(actor_id, op, encrypted_payload, None)
+    }
+
+    fn submit(
+        &mut self,
+        actor_id: &str,
+        op: CmdOp,
+        encrypted_payload: Option<Vec<u8>>,
+        new_engine: Option<CedarEngine>,
+    ) -> Result<LogEntry, StorageError> {
+        if self.unresolved.is_some() {
+            return Err(StorageError::ResyncRequired);
+        }
         let cmd = Command {
             writer_id: self.writer_id.clone(),
             lease_epoch: self.lease_epoch,
@@ -588,6 +657,17 @@ impl<S: TenantLogStore> FencedTenantWriter<S> {
 
         let (next_state, entry) =
             apply_with_engine(&self.state, &cmd, self.policy_schedule.current_engine())?;
+
+        if let Some(engine) = &new_engine
+            && !next_state
+                .principals
+                .get(actor_id)
+                .is_some_and(|p| engine.allows_op(&next_state.policy, p, &cmd.op))
+        {
+            return Err(StorageError::Policy(format!(
+                "the new bundle would stop '{actor_id}' from activating another one"
+            )));
+        }
 
         let (ver_id, term_id, source_id, tier, promoted_certified_vid) = match &entry.body.op {
             CmdOp::ProposeDraft(p) => (
@@ -633,7 +713,8 @@ impl<S: TenantLogStore> FencedTenantWriter<S> {
             | CmdOp::ApproveTermErasure(_)
             | CmdOp::ApproveSourceErasure(_)
             | CmdOp::RevokePrincipal(_)
-            | CmdOp::SetAnalystDraftPolicy(_) => (None, None, None, None, None),
+            | CmdOp::SetAnalystDraftPolicy(_)
+            | CmdOp::ActivatePolicyBundle(_) => (None, None, None, None, None),
         };
 
         if encrypted_payload.is_some() && term_id.is_none() {
@@ -653,8 +734,9 @@ impl<S: TenantLogStore> FencedTenantWriter<S> {
             _ => None,
         };
 
+        let bundle = new_engine.as_ref().map(|e| e.to_record(entry.body.seq + 1));
         let session = TenantSession::new(&self.tenant_id);
-        self.store.append_fenced(
+        let appended = self.store.append_fenced(
             &session,
             PersistedLogRecord {
                 tenant_id: self.tenant_id.clone(),
@@ -668,8 +750,19 @@ impl<S: TenantLogStore> FencedTenantWriter<S> {
             promoted_certified_vid,
             purge_term,
             purge_source,
-        )?;
+            bundle.as_ref(),
+        );
+        if let Err(err) = appended {
+            if err.leaves_head_unknown() {
+                self.unresolved = Some(entry);
+            }
+            return Err(err);
+        }
 
+        if let Some(engine) = new_engine {
+            self.policy_schedule
+                .activate_at_seq(entry.body.seq + 1, engine);
+        }
         self.state = next_state;
         Ok(entry)
     }

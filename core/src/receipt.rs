@@ -108,6 +108,9 @@ pub struct SnapshotMerkleTree {
     index_by_ver_id: BTreeMap<i64, usize>,
     levels: Vec<Vec<Digest>>,
     root: Digest,
+    /// Log position the snapshot was taken at, so an outdated tree cannot be signed as current.
+    log_len: i64,
+    log_head_hash: Digest,
 }
 
 impl SnapshotMerkleTree {
@@ -153,10 +156,10 @@ impl SnapshotMerkleTree {
             (&a.scope, &a.term_id, a.ver_id).cmp(&(&b.scope, &b.term_id, b.ver_id))
         });
 
-        Self::from_sorted_leaves(leaves)
+        Self::from_sorted_leaves(leaves, st.log_len, st.head_hash)
     }
 
-    pub fn from_sorted_leaves(leaves: Vec<MerkleLeaf>) -> Self {
+    fn from_sorted_leaves(leaves: Vec<MerkleLeaf>, log_len: i64, log_head_hash: Digest) -> Self {
         let mut index_by_ver_id = BTreeMap::new();
         for (idx, leaf) in leaves.iter().enumerate() {
             index_by_ver_id.insert(leaf.ver_id, idx);
@@ -169,6 +172,8 @@ impl SnapshotMerkleTree {
                 index_by_ver_id,
                 levels: Vec::new(),
                 root: empty_root,
+                log_len,
+                log_head_hash,
             };
         }
 
@@ -198,7 +203,20 @@ impl SnapshotMerkleTree {
             index_by_ver_id,
             levels,
             root,
+            log_len,
+            log_head_hash,
         }
+    }
+
+    /// Fail unless this snapshot was taken at exactly `st`'s log position.
+    fn check_current(&self, st: &CoreState) -> Result<(), ReceiptVerifyError> {
+        if self.log_len != st.log_len || self.log_head_hash != st.head_hash {
+            return Err(ReceiptVerifyError::StaleSnapshot {
+                tree_seq: self.log_len,
+                state_seq: st.log_len,
+            });
+        }
+        Ok(())
     }
 
     pub fn root(&self) -> Digest {
@@ -247,21 +265,23 @@ pub struct SignedCheckpoint {
 }
 
 impl SignedCheckpoint {
+    /// Sign `tree`'s root as the checkpoint at `st`'s log position. Fails if `tree` is outdated.
     pub fn sign(
         tenant_id: &str,
         st: &CoreState,
         tree: &SnapshotMerkleTree,
         signing_key: &SigningKey,
-    ) -> Self {
+    ) -> Result<Self, ReceiptVerifyError> {
+        tree.check_current(st)?;
         let msg = checkpoint_signing_message(tenant_id, st.log_len, st.head_hash, tree.root());
         let sig = signing_key.sign(msg.as_bytes());
-        Self {
+        Ok(Self {
             tenant_id: tenant_id.to_string(),
             checkpoint_seq: st.log_len,
             log_head_hash: st.head_hash,
             state_merkle_root: tree.root(),
             signature_hex: hex::encode(sig.to_bytes()),
-        }
+        })
     }
 
     pub fn verify(&self, verifying_key: &VerifyingKey) -> Result<(), ReceiptVerifyError> {
@@ -418,13 +438,15 @@ pub enum ReceiptVerifyError {
     },
     #[error("resolved_scope in policy decision does not match caller home_scope or served scope")]
     InvalidResolvedScope,
+    #[error("Merkle snapshot was taken at seq {tree_seq}, but the state is at seq {state_seq}")]
+    StaleSnapshot { tree_seq: i64, state_seq: i64 },
 }
 
 impl ReadReceipt {
     /// Construct and sign a [`ReadReceipt`] for one or more served term versions at the current snapshot.
     ///
     /// Fails closed if `caller_id` is unknown, revoked, or not authorized to read every entry in `served`
-    /// under `cedar` and `st` (`serve_term_with_engine`).
+    /// under `cedar` and `st` (`serve_term_with_engine`), or if `tree` is not a snapshot of `st`.
     #[allow(clippy::too_many_arguments)]
     pub fn issue(
         tenant_id: &str,
@@ -438,6 +460,7 @@ impl ReadReceipt {
         sql_conformance: Option<SqlConformanceAttestation>,
         signing_key: &SigningKey,
     ) -> Result<Self, ReceiptVerifyError> {
+        tree.check_current(st)?;
         let Some(caller) = st.principals.get(caller_id) else {
             return Err(ReceiptVerifyError::UnauthorizedCaller {
                 caller_id: caller_id.to_string(),

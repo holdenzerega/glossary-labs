@@ -19,16 +19,17 @@ log.
   (2 writers with failover, 3 human stewards on 2 teams, 2 tenant admins,
   2 AI agents with distinct Cedar tier floors, 1 deterministic system sync
   actor, 2 scopes, 2 terms with `StandardBlast` and `HighBlast`, 2 sources, and
-  2 warehouse columns) plus all ten safety invariants and reachability witnesses.
+  2 warehouse columns) plus all eleven safety invariants and reachability witnesses.
 - [`glossary_verify.qnt`](glossary_verify.qnt): finite-state configuration over
-  `glossary_core` that TLC checks exhaustively in CI (~1.24M distinct states).
+  `glossary_core` that TLC checks exhaustively in CI (~1.37M distinct states).
   It explores 3 commands from an empty log and 2 commands from each of six
   seeds: states built by real commands up to just before a quorum completes, a
   replacement is certified, a stale review is signed, a scope override drifts, or
   an erasure gets its second approval. This is a bounded check, not a proof for
   logs of any length.
 - [`check_reachability.sh`](check_reachability.sh): fails if TLC's bounds stop
-  covering superseded, erased, reinstated or drifted certified versions.
+  covering superseded, erased, reinstated or drifted certified versions, or a
+  policy bundle change.
 - [`glossary_tests.qnt`](glossary_tests.qnt): deterministic `quint test`
   scenarios covering positive lifecycle flows, TOCTOU schema-drift races,
   distinct-team quorum enforcement, scope overrides, two-person erasure,
@@ -63,6 +64,9 @@ log.
    stale review cannot replace a newer definition.
 10. `TwoPersonErasure`: every erased term and source was approved by two distinct
     human admins.
+11. `PolicyBundleLogged`: the Cedar bundle in force is the one named by the latest
+    `ActivatePolicyBundle` log entry (or the initial one), and only a human admin can
+    submit that command. The rules inside a bundle are not modelled.
 
 `AuthorizedTransitions` also checks every accepted command against the
 independent role table. Each unit test ends by replaying its log from the initial
@@ -90,14 +94,16 @@ quint run spec/glossary_model.qnt --backend=rust --max-samples=10000 --max-steps
   --invariants UniqueCertified HumanCertifies DriftBlocksCertified \
                AuthorizedTransitions ErasureIsFinal NoResurrection LogMonotonic \
                CertifiedNotShadowed SingleCertifiedLineage TwoPersonErasure \
+               PolicyBundleLogged \
   --witnesses ReachesHighBlastCertified ReachesCertifiedSuperseded ReachesCertifiedDrifted \
-              ReachesCertifiedErased ReachesCertifiedDeprecated ReachesSourceErased
+              ReachesCertifiedErased ReachesCertifiedDeprecated ReachesSourceErased \
+              ReachesPolicyBundleActivated
 
 # 4. Export ITF traces for model-based replay against the Rust core
 quint run spec/glossary_model.qnt --backend=rust --max-samples=100 --n-traces=100 \
   --max-steps=20 --out-itf='out/trace_{seq}.itf.json' --invariant=AllInvariants
 
-# 5. Exhaustive breadth-first model checking via TLC (~1.24M distinct states)
+# 5. Exhaustive breadth-first model checking via TLC (~1.37M distinct states)
 quint verify spec/glossary_verify.qnt --backend=tlc --invariant=AllInvariants
 
 # 6. Confirm the TLC bounds still reach the interesting states

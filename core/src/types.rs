@@ -342,6 +342,9 @@ impl TermVersion {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PolicyState {
     pub policy_epoch: i64,
+    /// Hash of the Cedar bundle in force ([`crate::policy::CedarEngine::source_hash`]). Changes only
+    /// through a logged [`CmdOp::ActivatePolicyBundle`]. Symbolic only in Quint model states.
+    pub bundle_hash: PayloadCommitment,
     pub revoked: BTreeSet<String>,
     pub analyst_allows_draft: bool,
 }
@@ -374,6 +377,8 @@ pub enum CmdOp {
     ApproveSourceErasure(String),
     RevokePrincipal(String),
     SetAnalystDraftPolicy(bool),
+    /// Replace the Cedar bundle with the one that has this hash, from the next log entry on.
+    ActivatePolicyBundle(PayloadCommitment),
 }
 
 impl CmdOp {
@@ -393,6 +398,7 @@ impl CmdOp {
             Self::ApproveSourceErasure(_) => "ApproveSourceErasure",
             Self::RevokePrincipal(_) => "RevokePrincipal",
             Self::SetAnalystDraftPolicy(_) => "SetAnalystDraftPolicy",
+            Self::ActivatePolicyBundle(_) => "ActivatePolicyBundle",
         }
     }
 
@@ -462,6 +468,10 @@ impl CmdOp {
             Self::SetAnalystDraftPolicy(allow) => {
                 h.update_u8(0x0E);
                 h.update_bool(*allow);
+            }
+            Self::ActivatePolicyBundle(bundle_hash) => {
+                h.update_u8(0x0F);
+                bundle_hash.encode_into(h);
             }
         }
     }

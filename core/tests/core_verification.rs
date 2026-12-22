@@ -2,22 +2,28 @@
 //! for `glossary-core`.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 
 use ed25519_dalek::SigningKey;
 use proptest::prelude::*;
 
 use glossary_core::SafeAuditEvent;
 use glossary_core::kernel::{
-    acquire_lease, apply, apply_with_engine, check_state_invariants, replay_log, serve_term,
+    ReplayError, acquire_lease, apply, apply_with_engine, check_state_invariants, replay_log,
+    serve_term,
 };
-use glossary_core::policy::{CedarEngine, cedar_allows_op, min_tier_for_role, role_permits_op};
+use glossary_core::policy::{
+    CedarEngine, CedarPolicyBundleRecord, DEFAULT_CEDAR_POLICY, cedar_allows_op, min_tier_for_role,
+    role_permits_op,
+};
 use glossary_core::receipt::{
     ReadReceipt, ReceiptVerifyError, SQL_CONFORMANCE_CHECK_KIND, SignedCheckpoint,
     SnapshotMerkleTree, SqlConformanceAttestation, verify_receipt_offline,
 };
 use glossary_core::storage::{
-    FencedTenantWriter, MemoryTenantLogStore, POSTGRES_TENANT_LOG_MIGRATION_SQL, StorageError,
-    TenantLogStore, TenantSession,
+    FencedTenantWriter, MemoryTenantLogStore, POSTGRES_TENANT_LOG_MIGRATION_SQL,
+    PersistedLogRecord, StorageError, TenantLogStore, TenantSession, TenantSnapshot, WriterLease,
 };
 use glossary_core::types::{
     BlastRadius, CmdOp, Command, CoreState, Edge, EdgeKind, Evidence, GENESIS_HASH, KeyStatus,
@@ -115,6 +121,7 @@ fn model_initial_state() -> CoreState {
         principals,
         policy: PolicyState {
             policy_epoch: 1,
+            bundle_hash: PayloadCommitment::Symbolic(1),
             revoked: BTreeSet::new(),
             analyst_allows_draft: false,
         },
@@ -198,6 +205,7 @@ fn cedar_policy_exhaustively_matches_independent_role_table_and_tier_floors() {
         CmdOp::ApproveSourceErasure("src_dbt".to_string()),
         CmdOp::RevokePrincipal("agent_analyst".to_string()),
         CmdOp::SetAnalystDraftPolicy(true),
+        CmdOp::ActivatePolicyBundle(PayloadCommitment::Symbolic(2)),
     ];
 
     for role in roles {
@@ -218,6 +226,7 @@ fn cedar_policy_exhaustively_matches_independent_role_table_and_tier_floors() {
                     }
                     let policy = PolicyState {
                         policy_epoch: 1,
+                        bundle_hash: PayloadCommitment::Symbolic(1),
                         revoked: rev_set,
                         analyst_allows_draft,
                     };
@@ -487,7 +496,8 @@ fn merkle_receipt_verifies_offline_with_compact_proof_and_survives_sibling_erasu
 
     let tree_ckpt_1 = SnapshotMerkleTree::from_core_state("tenant_acme", &st);
     assert_eq!(tree_ckpt_1.leaf_count(), 1_000);
-    let signed_ckpt_1 = SignedCheckpoint::sign("tenant_acme", &st, &tree_ckpt_1, &signing_key);
+    let signed_ckpt_1 =
+        SignedCheckpoint::sign("tenant_acme", &st, &tree_ckpt_1, &signing_key).unwrap();
     signed_ckpt_1.verify(&verifying_key).unwrap();
 
     let mut receipt = ReadReceipt::issue(
@@ -576,11 +586,38 @@ fn merkle_receipt_verifies_offline_with_compact_proof_and_survives_sibling_erasu
     else {
         panic!("expected term_0001 to be served to analyst");
     };
+
+    // The state has moved on since `tree_ckpt_1`, so neither a receipt nor a checkpoint may be
+    // signed over its outdated root.
+    let stale = ReceiptVerifyError::StaleSnapshot {
+        tree_seq: signed_ckpt_1.checkpoint_seq,
+        state_seq: st.log_len,
+    };
     assert_eq!(
         ReadReceipt::issue(
             "tenant_acme",
             &st,
             &tree_ckpt_1,
+            CedarEngine::global_default(),
+            "agent_analyst",
+            Scope::Org,
+            std::slice::from_ref(&served_01_analyst),
+            1_798_000_123_456,
+            None,
+            &signing_key,
+        ),
+        Err(stale)
+    );
+    assert!(matches!(
+        SignedCheckpoint::sign("tenant_acme", &st, &tree_ckpt_1, &signing_key),
+        Err(ReceiptVerifyError::StaleSnapshot { .. })
+    ));
+    let tree_ckpt_2 = SnapshotMerkleTree::from_core_state("tenant_acme", &st);
+    assert_eq!(
+        ReadReceipt::issue(
+            "tenant_acme",
+            &st,
+            &tree_ckpt_2,
             CedarEngine::global_default(),
             "agent_regulated",
             Scope::team_a(),
@@ -601,7 +638,7 @@ fn merkle_receipt_verifies_offline_with_compact_proof_and_survives_sibling_erasu
         ReadReceipt::issue(
             "tenant_acme",
             &st,
-            &tree_ckpt_1,
+            &tree_ckpt_2,
             CedarEngine::global_default(),
             "ghost_caller",
             Scope::Org,
@@ -618,7 +655,7 @@ fn merkle_receipt_verifies_offline_with_compact_proof_and_survives_sibling_erasu
         ReadReceipt::issue(
             "tenant_acme",
             &st,
-            &tree_ckpt_1,
+            &tree_ckpt_2,
             CedarEngine::global_default(),
             "agent_analyst",
             Scope::team_a(),
@@ -687,13 +724,16 @@ fn storage_enforces_rls_fencing_policy_schedule_tail_integrity_and_scoped_cipher
         .execute("steward_b", CmdOp::ReinstateVersion(1), None)
         .unwrap();
 
-    // Activate a tightened Cedar policy starting at the next sequence (`seq = 6`) forbidding `steward_a` from `DeprecateVersion`.
+    // Activate a tightened Cedar policy as `seq = 6`, in force from `seq = 7`, forbidding `steward_a` from `DeprecateVersion`.
     let tightened = format!(
         "{}\nforbid(principal == Principal::\"steward_a\", action == Action::\"DeprecateVersion\", resource);",
         glossary_core::policy::DEFAULT_CEDAR_POLICY
     );
-    let bundle = w1_acme.activate_cedar_policy(&tightened).unwrap();
-    assert_eq!(bundle.effective_from_seq, 6);
+    let activation = w1_acme
+        .activate_cedar_policy("admin_1", &tightened)
+        .unwrap();
+    assert_eq!(activation.body.seq, 6);
+    assert_eq!(activation.body.actor_id, "admin_1");
     assert_eq!(
         w1_acme.execute("steward_a", CmdOp::DeprecateVersion(1), None),
         Err(StorageError::Rejected(Rejection::Unauthorized))
@@ -722,13 +762,13 @@ fn storage_enforces_rls_fencing_policy_schedule_tail_integrity_and_scoped_cipher
         Err(StorageError::RlsTenantViolation { .. })
     ));
 
-    // Failover: `w2` acquires lease for `tenant_acme` (replaying `w1`'s 7 log entries across the policy upgrade!)
+    // Failover: `w2` acquires lease for `tenant_acme` (replaying `w1`'s 8 log entries across the policy upgrade!)
     // and permanently deposes `w1`.
     let mut w2_acme =
         FencedTenantWriter::recover_and_acquire("tenant_acme", "w2", &init_st, store.clone())
             .unwrap();
     assert_eq!(w2_acme.lease_epoch(), 2);
-    assert_eq!(w2_acme.state().log_len, 7);
+    assert_eq!(w2_acme.state().log_len, 8);
 
     // Tightened Cedar policy persisted and remains enforced on `w2` after failover!
     assert_eq!(
@@ -736,7 +776,7 @@ fn storage_enforces_rls_fencing_policy_schedule_tail_integrity_and_scoped_cipher
         Err(StorageError::Rejected(Rejection::Unauthorized))
     );
 
-    // Deposed `w1` gets non-retryable `WriterDeposed` (distinct from retryable `HeadConflict`).
+    // Deposed `w1` gets non-retryable `WriterDeposed` (distinct from `HeadConflict`).
     let deposed_err = w1_acme
         .execute("steward_b", CmdOp::RejectVersion(2), None)
         .unwrap_err();
@@ -770,8 +810,8 @@ fn storage_enforces_rls_fencing_policy_schedule_tail_integrity_and_scoped_cipher
         rows[1].encrypted_payload.as_deref(),
         Some(b"ciphertext_v1_review_note".as_slice())
     );
-    assert_eq!(rows[5].encrypted_payload, None);
     assert_eq!(rows[6].encrypted_payload, None);
+    assert_eq!(rows[7].encrypted_payload, None);
 
     // Two-admin term erasure on `t_std` wipes ALL remaining ciphertexts (including `RequestReview(1)`!).
     w2_acme
@@ -809,6 +849,263 @@ fn storage_enforces_rls_fencing_policy_schedule_tail_integrity_and_scoped_cipher
     assert!(matches!(
         trunc_res,
         Err(StorageError::CorruptOrTruncatedLog { .. })
+    ));
+}
+
+/// Wraps the in-memory store to lose the reply of a committed append, or to alter stored bundles.
+#[derive(Clone, Default)]
+struct FaultyStore {
+    inner: MemoryTenantLogStore,
+    lose_next_reply: Arc<AtomicBool>,
+    drop_bundles_from_seq: Arc<AtomicI64>,
+}
+
+impl FaultyStore {
+    fn alter(&self, mut snap: TenantSnapshot) -> TenantSnapshot {
+        let from = self.drop_bundles_from_seq.load(Ordering::SeqCst);
+        if from > 0 {
+            snap.policy_bundles.retain(|b| b.effective_from_seq < from);
+        }
+        snap
+    }
+}
+
+impl TenantLogStore for FaultyStore {
+    fn acquire_writer_lease(
+        &self,
+        session: &TenantSession,
+        tenant_id: &str,
+        writer_id: &str,
+    ) -> Result<WriterLease, StorageError> {
+        self.inner
+            .acquire_writer_lease(session, tenant_id, writer_id)
+    }
+
+    fn append_fenced(
+        &self,
+        session: &TenantSession,
+        record: PersistedLogRecord,
+        promoted: Option<i64>,
+        purge_term: Option<&str>,
+        purge_source: Option<&str>,
+        bundle: Option<&CedarPolicyBundleRecord>,
+    ) -> Result<(), StorageError> {
+        self.inner
+            .append_fenced(session, record, promoted, purge_term, purge_source, bundle)?;
+        if self.lose_next_reply.swap(false, Ordering::SeqCst) {
+            return Err(StorageError::Backend("connection closed".to_string()));
+        }
+        Ok(())
+    }
+
+    fn read_log(
+        &self,
+        session: &TenantSession,
+        tenant_id: &str,
+    ) -> Result<Vec<PersistedLogRecord>, StorageError> {
+        self.inner.read_log(session, tenant_id)
+    }
+
+    fn read_policy_bundles(
+        &self,
+        session: &TenantSession,
+        tenant_id: &str,
+    ) -> Result<Vec<CedarPolicyBundleRecord>, StorageError> {
+        self.inner.read_policy_bundles(session, tenant_id)
+    }
+
+    fn put_checkpoint(
+        &self,
+        session: &TenantSession,
+        checkpoint: SignedCheckpoint,
+    ) -> Result<(), StorageError> {
+        self.inner.put_checkpoint(session, checkpoint)
+    }
+
+    fn get_checkpoint(
+        &self,
+        session: &TenantSession,
+        tenant_id: &str,
+        checkpoint_seq: i64,
+    ) -> Result<Option<SignedCheckpoint>, StorageError> {
+        self.inner
+            .get_checkpoint(session, tenant_id, checkpoint_seq)
+    }
+
+    fn acquire_lease_and_read_snapshot(
+        &self,
+        session: &TenantSession,
+        tenant_id: &str,
+        writer_id: &str,
+        starting_bundle: &CedarPolicyBundleRecord,
+    ) -> Result<TenantSnapshot, StorageError> {
+        self.inner
+            .acquire_lease_and_read_snapshot(session, tenant_id, writer_id, starting_bundle)
+            .map(|s| self.alter(s))
+    }
+
+    fn read_snapshot(
+        &self,
+        session: &TenantSession,
+        tenant_id: &str,
+    ) -> Result<Option<TenantSnapshot>, StorageError> {
+        Ok(self
+            .inner
+            .read_snapshot(session, tenant_id)?
+            .map(|s| self.alter(s)))
+    }
+}
+
+#[test]
+fn logs_replay_under_the_starting_policy_saved_with_the_tenant_not_the_compiled_default() {
+    let store = MemoryTenantLogStore::new();
+    let init = model_initial_state();
+
+    // Stand in for an earlier build whose default policy also let stewards submit schema diffs.
+    let older_default = CedarEngine::from_cedar_str(&format!(
+        "{DEFAULT_CEDAR_POLICY}\npermit(principal == Principal::\"steward_a\", action == Action::\"ApplySchemaDiff\", resource);"
+    ))
+    .unwrap();
+    store
+        .acquire_lease_and_read_snapshot(
+            &TenantSession::new("acme"),
+            "acme",
+            "w0",
+            &older_default.to_record(1),
+        )
+        .unwrap();
+
+    let mut w1 =
+        FencedTenantWriter::recover_and_acquire("acme", "w1", &init, store.clone()).unwrap();
+    w1.execute(
+        "steward_a",
+        CmdOp::ApplySchemaDiff(BTreeSet::from(["col_1".to_string()])),
+        None,
+    )
+    .unwrap();
+
+    let w2 = FencedTenantWriter::recover_and_acquire("acme", "w2", &init, store.clone()).unwrap();
+    assert_eq!(w2.state().log_len, 1);
+    assert_eq!(
+        w2.current_cedar_engine().source_hash(),
+        older_default.source_hash()
+    );
+
+    // A brand-new tenant gets the current default, saved at sequence 1.
+    FencedTenantWriter::recover_and_acquire("globex", "w1", &init, store.clone()).unwrap();
+    assert_eq!(
+        store
+            .read_policy_bundles(&TenantSession::new("globex"), "globex")
+            .unwrap(),
+        vec![CedarEngine::global_default().to_record(1)]
+    );
+}
+
+#[test]
+fn policy_activation_is_admin_only_logged_and_checked_on_recovery() {
+    let store = FaultyStore::default();
+    let init = model_initial_state();
+    let mut w =
+        FencedTenantWriter::recover_and_acquire("acme", "w1", &init, store.clone()).unwrap();
+    let unauthorized = Err(StorageError::Rejected(Rejection::Unauthorized));
+    let allow_all = "permit(principal, action, resource);";
+
+    for actor in ["system_sync", "steward_a", "agent_regulated"] {
+        assert_eq!(w.activate_cedar_policy(actor, allow_all), unauthorized);
+    }
+    assert_eq!(w.state().log_len, 0);
+
+    let entry = w.activate_cedar_policy("admin_1", allow_all).unwrap();
+    let allow_all_hash = CedarEngine::from_cedar_str(allow_all)
+        .unwrap()
+        .bundle_commitment();
+    assert_eq!(entry.body.seq, 1);
+    assert_eq!(entry.body.op, CmdOp::ActivatePolicyBundle(allow_all_hash));
+    assert_eq!(w.state().policy.bundle_hash, allow_all_hash);
+
+    // Even a bundle that permits everything does not let another role replace the bundle.
+    assert_eq!(
+        w.activate_cedar_policy("system_sync", DEFAULT_CEDAR_POLICY),
+        unauthorized
+    );
+    // The bundle's text has to come with its hash.
+    assert!(matches!(
+        w.execute(
+            "admin_1",
+            CmdOp::ActivatePolicyBundle(CedarEngine::global_default().bundle_commitment()),
+            None
+        ),
+        Err(StorageError::Policy(_))
+    ));
+    // A bundle nobody could replace afterwards is refused, and so is the one already in force.
+    assert!(matches!(
+        w.activate_cedar_policy("admin_1", "forbid(principal, action, resource);"),
+        Err(StorageError::Policy(_))
+    ));
+    assert_eq!(
+        w.activate_cedar_policy("admin_1", allow_all),
+        Err(StorageError::Rejected(Rejection::InvalidTransition))
+    );
+    assert_eq!(w.state().log_len, 1);
+    w.execute(
+        "system_sync",
+        anchored_op("t_std", Scope::Org, 101, "col_1"),
+        None,
+    )
+    .unwrap();
+    check_state_invariants(w.state()).unwrap();
+
+    // Recovery refuses a history whose bundles are not the ones the log names.
+    store.drop_bundles_from_seq.store(2, Ordering::SeqCst);
+    assert_eq!(
+        FencedTenantWriter::recover_and_acquire("acme", "w2", &init, store.clone()).err(),
+        Some(StorageError::Replay(ReplayError::PolicyBundleMismatch {
+            seq: 2
+        }))
+    );
+    store.drop_bundles_from_seq.store(1, Ordering::SeqCst);
+    assert!(matches!(
+        FencedTenantWriter::recover_and_acquire("acme", "w2", &init, store.clone()).err(),
+        Some(StorageError::Policy(_))
+    ));
+    store.drop_bundles_from_seq.store(0, Ordering::SeqCst);
+    let w2 = FencedTenantWriter::recover_and_acquire("acme", "w2", &init, store).unwrap();
+    assert_eq!(w2.state().policy.bundle_hash, allow_all_hash);
+}
+
+#[test]
+fn writer_resyncs_after_an_append_whose_reply_was_lost() {
+    let store = FaultyStore::default();
+    let init = model_initial_state();
+    let mut w =
+        FencedTenantWriter::recover_and_acquire("acme", "w1", &init, store.clone()).unwrap();
+    let propose = anchored_op("t_std", Scope::Org, 101, "col_1");
+
+    store.lose_next_reply.store(true, Ordering::SeqCst);
+    let lost = w.execute("system_sync", propose.clone(), None).unwrap_err();
+    assert!(!lost.is_retryable());
+    assert_eq!(w.state().log_len, 0);
+
+    // Repeating the command could write it twice, so the writer refuses until it has resynced.
+    assert_eq!(
+        w.execute("system_sync", propose.clone(), None),
+        Err(StorageError::ResyncRequired)
+    );
+    let landed = w.resync().unwrap().expect("the append had committed");
+    assert_eq!(landed.body.op, propose);
+    assert_eq!(w.state().log_len, 1);
+    w.execute("steward_a", CmdOp::RequestReview(1), None)
+        .unwrap();
+    assert_eq!(w.resync(), Ok(None));
+
+    // Resyncing never takes the lease back from a newer writer.
+    store.lose_next_reply.store(true, Ordering::SeqCst);
+    w.execute("steward_a", CmdOp::SignCertification(1), None)
+        .unwrap_err();
+    FencedTenantWriter::recover_and_acquire("acme", "w2", &init, store).unwrap();
+    assert!(matches!(
+        w.resync(),
+        Err(StorageError::WriterDeposed { .. })
     ));
 }
 
@@ -889,7 +1186,7 @@ fn arb_fuzz_action() -> impl Strategy<Value = FuzzAction> {
         }),
         (0usize..8, 0u8..4)
             .prop_map(|(actor, cols_mask)| FuzzAction::SchemaDiff { actor, cols_mask }),
-        (0usize..8, 0u8..4, 0usize..3).prop_map(|(actor, kind, target)| FuzzAction::AdminOp {
+        (0usize..8, 0u8..5, 0usize..3).prop_map(|(actor, kind, target)| FuzzAction::AdminOp {
             actor,
             kind,
             target
@@ -1008,7 +1305,8 @@ proptest! {
                         0 => CmdOp::ApproveTermErasure(terms[target % 2].to_string()),
                         1 => CmdOp::ApproveSourceErasure(sources[target % 2].to_string()),
                         2 => CmdOp::RevokePrincipal(revocable[target % 3].to_string()),
-                        _ => CmdOp::SetAnalystDraftPolicy(target % 2 == 0),
+                        3 => CmdOp::SetAnalystDraftPolicy(target % 2 == 0),
+                        _ => CmdOp::ActivatePolicyBundle(PayloadCommitment::Symbolic(target as i64)),
                     };
                     if let Ok((next_st, _)) = apply(&st, &active_cmd(&st, actors[actor], op)) {
                         st = next_st;

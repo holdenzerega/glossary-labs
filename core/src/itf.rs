@@ -55,6 +55,7 @@ pub struct ReplayStats {
     pub reaches_certified_erased: usize,
     pub reaches_certified_deprecated: usize,
     pub reaches_source_erased: usize,
+    pub reaches_policy_bundle_activated: usize,
 }
 
 impl AddAssign for ReplayStats {
@@ -73,11 +74,12 @@ impl AddAssign for ReplayStats {
         self.reaches_certified_erased += rhs.reaches_certified_erased;
         self.reaches_certified_deprecated += rhs.reaches_certified_deprecated;
         self.reaches_source_erased += rhs.reaches_source_erased;
+        self.reaches_policy_bundle_activated += rhs.reaches_policy_bundle_activated;
     }
 }
 
 impl ReplayStats {
-    /// Check that all six reachability witnesses from `spec/glossary_model.qnt` were observed.
+    /// Check that all seven reachability witnesses from `spec/glossary_model.qnt` were observed.
     pub fn all_model_witnesses_reached(&self) -> bool {
         self.reaches_high_blast_certified > 0
             && self.reaches_certified_superseded > 0
@@ -85,6 +87,7 @@ impl ReplayStats {
             && self.reaches_certified_erased > 0
             && self.reaches_certified_deprecated > 0
             && self.reaches_source_erased > 0
+            && self.reaches_policy_bundle_activated > 0
     }
 }
 
@@ -220,6 +223,7 @@ pub fn verify_itf_trace_str(json_str: &str) -> Result<ReplayStats, ItfError> {
     let mut seen_erased = false;
     let mut seen_deprecated = false;
     let mut seen_source_erased = false;
+    let mut seen_policy_bundle_activated = false;
 
     for (idx, raw_state) in states_arr.iter().enumerate().skip(1) {
         let parsed = parse_trace_state(raw_state)?;
@@ -373,6 +377,9 @@ pub fn verify_itf_trace_str(json_str: &str) -> Result<ReplayStats, ItfError> {
         if !rust_core.erased_sources.is_empty() {
             seen_source_erased = true;
         }
+        if rust_core.policy.bundle_hash != initial_core.policy.bundle_hash {
+            seen_policy_bundle_activated = true;
+        }
     }
 
     // End-of-trace log-replay equivalence check (`log_replays` in `spec/glossary_invariants.qnt`).
@@ -396,6 +403,7 @@ pub fn verify_itf_trace_str(json_str: &str) -> Result<ReplayStats, ItfError> {
     stats.reaches_certified_erased = usize::from(seen_erased);
     stats.reaches_certified_deprecated = usize::from(seen_deprecated);
     stats.reaches_source_erased = usize::from(seen_source_erased);
+    stats.reaches_policy_bundle_activated = usize::from(seen_policy_bundle_activated);
 
     Ok(stats)
 }
@@ -708,6 +716,9 @@ fn parse_cmd_op(v: &Value) -> Result<CmdOp, ItfError> {
             val,
             "SetAnalystDraftPolicy",
         )?)),
+        "ActivatePolicyBundle" => Ok(CmdOp::ActivatePolicyBundle(PayloadCommitment::Symbolic(
+            parse_i64(val, "ActivatePolicyBundle")?,
+        ))),
         other => Err(ItfError::Decode {
             ctx: "CmdOp",
             detail: format!("unknown CmdOp tag '{other}'"),
@@ -821,6 +832,10 @@ fn parse_core_state(v: &Value) -> Result<CoreState, ItfError> {
     let pol_v = field(v, "policy", "CoreState")?;
     let policy = PolicyState {
         policy_epoch: parse_i64(field(pol_v, "policy_epoch", "PolicyState")?, "policy_epoch")?,
+        bundle_hash: PayloadCommitment::Symbolic(parse_i64(
+            field(pol_v, "bundle_hash", "PolicyState")?,
+            "bundle_hash",
+        )?),
         revoked: parse_str_set(field(pol_v, "revoked", "PolicyState")?, "revoked")?,
         analyst_allows_draft: parse_bool(
             field(pol_v, "analyst_allows_draft", "PolicyState")?,

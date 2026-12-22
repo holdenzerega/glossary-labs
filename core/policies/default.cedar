@@ -70,7 +70,8 @@ permit (
         Action::"ApproveTermErasure",
         Action::"ApproveSourceErasure",
         Action::"RevokePrincipal",
-        Action::"SetAnalystDraftPolicy"
+        Action::"SetAnalystDraftPolicy",
+        Action::"ActivatePolicyBundle"
     ],
     resource
 )

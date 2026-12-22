@@ -552,4 +552,26 @@ module glossary_tests {
       }),
       noop_assert_invariants,
     })
+
+  // 15. Only a human admin can replace the Cedar bundle, and doing so is a log entry that commits
+  //     to the new bundle.
+  run policyBundleActivationIsAdminOnlyAndLoggedTest =
+    init
+      .then(must_reject("system_sync", ActivatePolicyBundle(2), Unauthorized))
+      .then(must_reject("steward_a", ActivatePolicyBundle(2), Unauthorized))
+      .then(must_reject("agent_regulated", ActivatePolicyBundle(2), Unauthorized))
+      .then(must_reject("admin_1", ActivatePolicyBundle(1), InvalidTransition))
+      .then(must_reject("admin_1", ActivatePolicyBundle(-1), InvalidTransition))
+      .then(must_accept("admin_1", ActivatePolicyBundle(2)))
+      .then(all {
+        assert(core.log_len == 1),
+        assert(core.policy.bundle_hash == 2),
+        assert(core.policy.policy_epoch == 2),
+        assert(core.log_entries.get(1).body.op == ActivatePolicyBundle(2)),
+        must_accept("admin_2", ActivatePolicyBundle(1)),
+      })
+      .then(all {
+        assert(core.policy.bundle_hash == 1),
+        noop_assert_invariants,
+      })
 }

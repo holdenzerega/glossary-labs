@@ -10,7 +10,7 @@ trap 'rm -f "$log"' EXIT
 
 status=0
 for probe in NeverCertifiedSuperseded NeverCertifiedErased NeverCertifiedReinstated \
-             NeverHighBlastDrifted NeverSourceErased; do
+             NeverHighBlastDrifted NeverSourceErased NeverPolicyBundleActivated; do
   quint verify glossary_verify.qnt --backend=tlc --invariant="$probe" >"$log" 2>&1
   if grep -q '\[violation\]' "$log"; then
     echo "ok   $probe refuted (state is reached)"

@@ -62,13 +62,15 @@ jobs:
             --invariants UniqueCertified HumanCertifies DriftBlocksCertified \
                          AuthorizedTransitions ErasureIsFinal NoResurrection LogMonotonic \
                          CertifiedNotShadowed SingleCertifiedLineage TwoPersonErasure \
+                         PolicyBundleLogged \
             --witnesses ReachesHighBlastCertified ReachesCertifiedSuperseded ReachesCertifiedDrifted \
-                        ReachesCertifiedErased ReachesCertifiedDeprecated ReachesSourceErased > /tmp/sim.log \
+                        ReachesCertifiedErased ReachesCertifiedDeprecated ReachesSourceErased \
+                        ReachesPolicyBundleActivated > /tmp/sim.log \
             || { cat /tmp/sim.log; exit 1; }
           grep 'was observed in' /tmp/sim.log
           # Written to a file, not a pipe: quint exits before a pipe drains and drops the summary.
           # The traces only count if they reach the states the invariants are about.
-          test "$(grep -c 'was observed in' /tmp/sim.log)" -eq 6
+          test "$(grep -c 'was observed in' /tmp/sim.log)" -eq 7
           if grep 'was observed in 0 trace' /tmp/sim.log; then exit 1; fi
           mkdir -p out/itf
           quint run spec/glossary_model.qnt --backend=rust --max-samples=10 --n-traces=5 \
@@ -118,15 +120,7 @@ jobs:
     strategy:
       fail-fast: true
       matrix:
-        include:
-          - shard: 0
-            seed_base: "0x13579bdf2468ace0"
-          - shard: 1
-            seed_base: "0x3141592653589793"
-          - shard: 2
-            seed_base: "0x2718281828459045"
-          - shard: 3
-            seed_base: "0x9e3779b97f4a7c15"
+        shard: [0, 1, 2, 3]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -144,11 +138,14 @@ jobs:
       - name: Build release ITF replay driver
         run: cargo build --release --manifest-path core/Cargo.toml --bin replay_itf
       - name: Replay 2,500 Quint ITF traces against Rust core (10,000 total across 4 shards)
+        # Seeds come from the run id, so each run explores new traces and a re-run repeats them.
         run: |
+          seed_base=$(printf '0x%x' $(( GITHUB_RUN_ID * 4 + ${{ matrix.shard }} )))
+          echo "seed base: $seed_base"
           core/target/release/replay_itf quint \
             --spec spec/glossary_model.qnt \
             --traces 2500 \
             --max-steps 20 \
             --batch-size 325 \
-            --seed-base "${{ matrix.seed_base }}" \
+            --seed-base "$seed_base" \
             --require-witnesses

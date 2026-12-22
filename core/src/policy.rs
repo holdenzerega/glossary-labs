@@ -11,7 +11,10 @@ use cedar_policy::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::types::{CanonicalHasher, CmdOp, CoreState, Digest, PolicyState, Principal, Role, Tier};
+use crate::types::{
+    CanonicalHasher, CmdOp, CoreState, Digest, PayloadCommitment, PolicyState, Principal, Role,
+    Tier,
+};
 
 /// Embedded canonical Cedar policy set (`core/policies/default.cedar`).
 pub const DEFAULT_CEDAR_POLICY: &str = include_str!("../policies/default.cedar");
@@ -69,6 +72,29 @@ impl CedarEngine {
 
     pub fn source_hash(&self) -> Digest {
         self.source_hash
+    }
+
+    /// The commitment [`PolicyState::bundle_hash`] holds while this bundle is in force.
+    pub fn bundle_commitment(&self) -> PayloadCommitment {
+        PayloadCommitment::Sha256(self.source_hash)
+    }
+
+    /// Whether this engine is the bundle `state` says is in force. Model states carry a symbolic
+    /// bundle hash that names no real Cedar source, so any engine matches them.
+    pub fn is_in_force(&self, state: &PolicyState) -> bool {
+        match state.bundle_hash {
+            PayloadCommitment::Sha256(h) => h == self.source_hash,
+            PayloadCommitment::Symbolic(_) => true,
+        }
+    }
+
+    /// This bundle as the persisted record taking effect at `effective_from_seq`.
+    pub fn to_record(&self, effective_from_seq: i64) -> CedarPolicyBundleRecord {
+        CedarPolicyBundleRecord {
+            effective_from_seq,
+            policy_source: self.policy_source.clone(),
+            source_sha256: self.source_hash,
+        }
     }
 
     /// Compute the deterministic commitment over both the compiled Cedar rules and dynamic [`PolicyState`].
@@ -226,7 +252,8 @@ pub fn role_permits_op(p: &Principal, op: &CmdOp) -> bool {
         CmdOp::ApproveTermErasure(_)
         | CmdOp::ApproveSourceErasure(_)
         | CmdOp::RevokePrincipal(_)
-        | CmdOp::SetAnalystDraftPolicy(_) => admin,
+        | CmdOp::SetAnalystDraftPolicy(_)
+        | CmdOp::ActivatePolicyBundle(_) => admin,
     }
 }
 
@@ -264,8 +291,14 @@ impl Default for CedarPolicySchedule {
 
 impl CedarPolicySchedule {
     /// Reconstruct a historical [`CedarPolicySchedule`] from persisted bundle records.
+    ///
+    /// The records must include the tenant's starting bundle (`effective_from_seq == 1`). Falling
+    /// back to the compiled-in default would replay old entries under whatever policy this build
+    /// ships with, not the one they were accepted under.
     pub fn from_records(records: &[CedarPolicyBundleRecord]) -> Result<Self, PolicyError> {
-        let mut schedule = Self::default();
+        let mut schedule = Self {
+            by_effective_seq: BTreeMap::new(),
+        };
         for rec in records {
             if rec.effective_from_seq < 1 {
                 return Err(PolicyError::Evaluation(format!(
@@ -284,22 +317,17 @@ impl CedarPolicySchedule {
                 .by_effective_seq
                 .insert(rec.effective_from_seq, engine);
         }
+        if !schedule.by_effective_seq.contains_key(&1) {
+            return Err(PolicyError::Evaluation(
+                "tenant has no starting Cedar policy bundle (effective_from_seq 1)".to_string(),
+            ));
+        }
         Ok(schedule)
     }
 
     /// Activate a new compiled [`CedarEngine`] starting at `effective_from_seq` (`>= 1`).
-    pub fn activate_at_seq(
-        &mut self,
-        effective_from_seq: i64,
-        engine: CedarEngine,
-    ) -> CedarPolicyBundleRecord {
-        let rec = CedarPolicyBundleRecord {
-            effective_from_seq,
-            policy_source: engine.policy_source().to_string(),
-            source_sha256: engine.source_hash(),
-        };
+    pub fn activate_at_seq(&mut self, effective_from_seq: i64, engine: CedarEngine) {
         self.by_effective_seq.insert(effective_from_seq, engine);
-        rec
     }
 
     /// Return the [`CedarEngine`] that was in force at 1-indexed log position `seq`.

@@ -34,6 +34,8 @@ pub enum ReplayError {
     CommandRejected { seq: i64, reason: Rejection },
     #[error("logged payload commitment mismatch at seq {seq}")]
     CommitmentMismatch { seq: i64 },
+    #[error("Cedar bundle for seq {seq} is not the one the log put in force")]
+    PolicyBundleMismatch { seq: i64 },
 }
 
 /// Acquire a new writer lease (`acquire_lease` in `spec/glossary_core.qnt`).
@@ -564,6 +566,23 @@ pub fn apply_with_engine(
             let ep = next.policy.policy_epoch;
             Ok(append_log(next, cmd, PayloadCommitment::Symbolic(ep)))
         }
+
+        CmdOp::ActivatePolicyBundle(bundle_hash) => {
+            // Admin-only whatever the bundle in force says, so a permissive bundle cannot hand
+            // control of the policy itself to another role.
+            if !command_authorized(st, &cmd.actor_id, &cmd.op) {
+                return Err(Rejection::Unauthorized);
+            }
+            if !bundle_hash.is_valid_proposal_commitment() || *bundle_hash == st.policy.bundle_hash
+            {
+                return Err(Rejection::InvalidTransition);
+            }
+            let mut next = st.clone();
+            next.policy.policy_epoch += 1;
+            next.policy.bundle_hash = *bundle_hash;
+            let ep = next.policy.policy_epoch;
+            Ok(append_log(next, cmd, PayloadCommitment::Symbolic(ep)))
+        }
     }
 }
 
@@ -802,6 +821,11 @@ pub fn replay_log_with_schedule(
         };
 
         let engine_at_seq = policy_schedule.engine_at_seq(entry.body.seq);
+        if !engine_at_seq.is_in_force(&st.policy) {
+            return Err(ReplayError::PolicyBundleMismatch {
+                seq: entry.body.seq,
+            });
+        }
         let (next_st, replayed_entry) =
             apply_with_engine(&st, &cmd, engine_at_seq).map_err(|reason| {
                 ReplayError::CommandRejected {
@@ -1028,6 +1052,15 @@ pub fn check_state_invariants(st: &CoreState) -> Result<(), &'static str> {
         if !two_admins(&st.pending_source_erasures, src) {
             return Err("TwoPersonErasure(source)");
         }
+    }
+
+    // 11. PolicyBundleLogged: the bundle in force is the one the latest logged activation named.
+    let last_activated = st.log_entries.values().rev().find_map(|e| match e.body.op {
+        CmdOp::ActivatePolicyBundle(h) => Some(h),
+        _ => None,
+    });
+    if last_activated.is_some_and(|h| h != st.policy.bundle_hash) {
+        return Err("PolicyBundleLogged");
     }
 
     Ok(())

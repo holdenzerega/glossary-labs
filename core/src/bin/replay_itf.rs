@@ -51,13 +51,14 @@ fn main() {
                 elapsed
             );
             println!(
-                "     witnesses: high_blast_cert={} superseded={} drifted={} erased={} deprecated={} source_erased={}",
+                "     witnesses: high_blast_cert={} superseded={} drifted={} erased={} deprecated={} source_erased={} policy_activated={}",
                 stats.reaches_high_blast_certified,
                 stats.reaches_certified_superseded,
                 stats.reaches_certified_drifted,
                 stats.reaches_certified_erased,
                 stats.reaches_certified_deprecated,
                 stats.reaches_source_erased,
+                stats.reaches_policy_bundle_activated,
             );
             if require_witnesses && !stats.all_model_witnesses_reached() {
                 eprintln!(
@@ -320,7 +321,7 @@ fn execute_waves(
                         Err(e) => {
                             let mut guard = err_ref.lock().unwrap();
                             if guard.is_none() {
-                                *guard = Some(e.to_string());
+                                *guard = Some(format!("batch {batch_id} (seed 0x{seed:016x}): {e}"));
                             }
                         }
                     }

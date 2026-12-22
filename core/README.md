@@ -14,7 +14,9 @@ specified in [docs/spec.md](../docs/spec.md) and [spec/](../spec/README.md).
 - [`policies/default.cedar`](policies/default.cedar) & [`src/policy.rs`](src/policy.rs):
   real `cedar-policy` evaluation for write commands and read tier floors,
   historical `CedarPolicySchedule` for replaying log entries under the exact
-  policy active at each sequence position, and the independent `role_permits_op`
+  policy active at each sequence position (each tenant's starting bundle is saved
+  with it, and later ones are logged `ActivatePolicyBundle` commands only a human
+  admin can submit), and the independent `role_permits_op`
   cross-check from [`spec/glossary_invariants.qnt`](../spec/glossary_invariants.qnt).
 - [`src/kernel.rs`](src/kernel.rs): pure, clockless, I/O-free `apply()`,
   `serve_term()`, `acquire_lease()`, deterministic `replay_log()` /
@@ -32,7 +34,8 @@ specified in [docs/spec.md](../docs/spec.md) and [spec/](../spec/README.md).
   both parent tables and every child partition (`tenant_log_p0..p3`) under
   `glossary_app` (`NOSUPERUSER NOBYPASSRLS`), atomic single-transaction
   lease-first failover + tail-completeness verification, distinct SQLSTATEs
-  (`GF001` non-retryable deposed writer vs `GF002` retryable head conflict), and
+  (`GF001` deposed writer vs `GF002` head conflict, which needs
+  `FencedTenantWriter::resync`), automatic retry of serialization conflicts, and
   in-SQL scoped ciphertext erasure across all version/term operations.
 - [`src/itf.rs`](src/itf.rs) & [`src/bin/replay_itf.rs`](src/bin/replay_itf.rs):
   Quint `.itf.json` trace parser and multi-worker replay CLI verifying step-by-step
@@ -43,6 +46,18 @@ specified in [docs/spec.md](../docs/spec.md) and [spec/](../spec/README.md).
   Cedar/spec cross-product test, 1,000-term compact Merkle receipt &
   sibling-erasure survival test, live PostgreSQL 17 partition-RLS/erasure/fencing
   integration suite, and 256-case `proptest` randomized property suite.
+
+## Database roles
+
+Every transaction runs as `glossary_app`, so the login role must be allowed to
+`SET ROLE` to it. The migration creates `glossary_app` and grants it to the role
+that runs the migration (a database owner with `CREATEROLE` is enough; it need not
+be a superuser). If the service logs in as a different role, grant it once (this
+syntax needs Postgres 16 or later):
+
+```sql
+GRANT glossary_app TO my_service_login WITH INHERIT FALSE, SET TRUE;
+```
 
 ## Running checks locally
 
@@ -57,7 +72,8 @@ cargo clippy --manifest-path core/Cargo.toml --all-targets -- -D warnings
 cargo run --release --manifest-path core/Cargo.toml --bin replay_itf -- \
   quint --spec spec/glossary_model.qnt --traces 1000 --batch-size 250 --require-witnesses
 
-# 3. Full 10,000-trace PR gate (sharded across 4 CI runners on every PR)
+# 3. Full 10,000-trace PR gate (sharded across 4 CI runners on every PR). CI derives each
+#    shard's seed from the workflow run and prints it; pass it as --seed-base to reproduce.
 cargo run --release --manifest-path core/Cargo.toml --bin replay_itf -- \
   quint --spec spec/glossary_model.qnt --traces 10000 --batch-size 500 --require-witnesses
 ```
