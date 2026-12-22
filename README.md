@@ -8,21 +8,29 @@ spec is [docs/spec.md](docs/spec.md) (synced with the
 
 ## What is here (week 1)
 
-The spec's first move: the **Snowflake and dbt conflict miner**—which works
-zero-config on any company's dbt project and query history, and ships optional
-starter ontology packs (`--pack fintech`, `--pack pc`, `--pack saas`)—plus a
-deterministic fixture warehouse it is tested against.
+The spec's two parallel Week-1 tracks:
+
+1. **Snowflake and dbt conflict miner (`miner/`):** works zero-config on any
+   company's dbt project and query history, ships optional starter ontology
+   packs (`--pack fintech`, `--pack pc`, `--pack saas`), and is tested against a
+   deterministic fixture warehouse.
+2. **Formal specification (`spec/`):** domain-agnostic Quint model of the
+   trusted core (`apply`, `serve_term`, assurance tiers, distinct-team quorums,
+   schema-epoch drift gating, Cedar authorization, two-person erasure, and
+   writer lease fencing), verified in CI with `quint test`, 10,000 randomized
+   traces, ITF trace generation, and exhaustive TLC model checking.
 
 ```
 docs/spec.md                 build spec (horizontal platform + optional starter packs)
+spec/                        Quint formal spec, unit tests, and exhaustive TLC verifier (`spec/README.md`)
 miner/                       Python package `glossary-miner` (sqlglot + DuckDB + starter packs)
 fixtures/pc_warehouse/       deterministic fixture warehouse generator, dbt manifest, cohorts, query history
 examples/                    conflict reports generated from the fixture (CI checks they are current)
 ```
 
-Planned next, in parallel per the spec: `spec/` (Quint: domain-agnostic
-lifecycle, assurance tiers, Cedar authorization, erasure) and `core/` (pure Rust
-`apply()` over a Postgres per-tenant hash-chained log).
+Planned next: `core/` (pure Rust `apply()` replaying Quint ITF traces step-for-step
+over a Postgres per-tenant hash-chained log) and the Claude extractor for
+unmapped query-history aggregates.
 
 ## Quick start
 
