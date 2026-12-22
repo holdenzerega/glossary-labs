@@ -112,7 +112,9 @@ Every query on a customer warehouse goes through `Warehouse.run`, which enforces
   `fill_nulls_with`, `median`/`percentile`, and `Dimension` / `TimeDimension` /
   `Entity` filter templates). Multi-period `cumulative`, `conversion` and
   `offset_window` metrics cannot run on a single closed cohort and are listed
-  under skipped dbt metrics rather than halting the run.
+  under skipped dbt metrics rather than halting the run. So are metrics whose
+  filter needs a join to another semantic model, such as
+  `{{ Dimension('customer__region') }}` on an orders measure.
 - Measures are found by alias. A metric computed under a name the ontology does
   not know lands in the unmapped list rather than being clustered; the Claude
   extractor (weeks 2 to 4) proposes those mappings as Drafts.

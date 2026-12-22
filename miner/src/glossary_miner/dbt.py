@@ -5,8 +5,9 @@ including nested derived/ratio references, `fill_nulls_with`, `median` and
 `percentile` aggregations, and `Dimension` / `TimeDimension` / `Entity` filter
 templates (with semantic-model `expr` and `metric_time` resolution). Metrics
 that cannot be evaluated on a single closed cohort (`cumulative`, `conversion`,
-`offset_window` / `offset_to_grain`, or custom Jinja macros) are recorded in
-`Manifest.skipped` instead of aborting the run.
+`offset_window` / `offset_to_grain`, or custom Jinja macros), or whose filters
+need a join to another semantic model, are recorded in `Manifest.skipped`
+instead of aborting the run.
 """
 
 from __future__ import annotations
@@ -51,8 +52,10 @@ _AGG = {
 
 _SIMPLE_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _TEMPLATE_CALL_RE = re.compile(
-    r"\{\{\s*(Dimension|TimeDimension|Entity)\(\s*(['\"])([^'\"]+)\2[^)]*\)\s*\}\}"
+    r"\{\{\s*(Dimension|TimeDimension|Entity)\(\s*(['\"])([^'\"]+)\2([^)]*)\)\s*\}\}"
 )
+_GRAIN_ARG_RE = re.compile(r"^\s*,\s*(?:time_granularity_name\s*=\s*)?(['\"])(\w+)\1\s*,?\s*$")
+_GRAINS = {"second", "minute", "hour", "day", "week", "month", "quarter", "year"}
 
 
 def _raw_filter_templates(f: Any) -> list[str]:
@@ -77,40 +80,92 @@ def _wrap_expr(sql_expr: str) -> str:
     return s if _SIMPLE_IDENT_RE.match(s) else f"({s})"
 
 
-def _resolve_template_ref(kind: str, ref: str, sm: dict[str, Any], measure: dict[str, Any]) -> str:
-    dims = {d["name"].lower(): d for d in sm.get("dimensions", []) if d.get("name")}
-    ents = {e["name"].lower(): e for e in sm.get("entities", []) if e.get("name")}
+def _truncate(col: str, grain: str, dialect: str) -> str:
+    if dialect == "bigquery":
+        return f"DATETIME_TRUNC({col}, {'ISOWEEK' if grain == 'week' else grain.upper()})"
+    return f"DATE_TRUNC('{grain}', {col})"
+
+
+def _check_local(ref: str, sm: dict[str, Any], known_entities: set[str]) -> None:
+    """Raise unless `ref` (`entity__name`) is a column of `sm` itself.
+
+    MetricFlow reaches a semantic model's own dimensions through its primary,
+    unique or natural entities. A foreign entity, or one that only another
+    semantic model declares, means a join, which a single-relation scalar
+    cannot express.
+    """
+    prefix, sep, _ = ref.rpartition("__")
+    if not sep:
+        return
+    prefix = prefix.lower()
+    ents = {e["name"].lower(): e for e in sm.get("entities") or [] if e.get("name")}
+    if prefix in ents:
+        local = str(ents[prefix].get("type") or "").lower() != "foreign"
+    elif prefix in (str(sm.get("primary_entity") or "").lower(), str(sm.get("name") or "").lower()):
+        local = True
+    else:
+        # Without declared entities there is nothing local to check the prefix against.
+        local = not ents and "__" not in prefix and prefix not in known_entities
+    if not local:
+        raise UnsupportedMetricError(f"filter on {ref!r} needs a join from semantic model {sm.get('name')!r}")
+
+
+def _resolve_template_ref(
+    kind: str,
+    ref: str,
+    args: str,
+    sm: dict[str, Any],
+    measure: dict[str, Any],
+    dialect: str,
+    known_entities: set[str],
+) -> str:
+    dims = {d["name"].lower(): d for d in sm.get("dimensions") or [] if d.get("name")}
+    ents = {e["name"].lower(): e for e in sm.get("entities") or [] if e.get("name")}
+
+    grain = None
+    if args.strip():
+        m = _GRAIN_ARG_RE.match(args) if kind == "TimeDimension" else None
+        if m is None:  # e.g. entity_path=[...], which means a join
+            raise UnsupportedMetricError(f"unsupported arguments in {kind}({ref!r}{args})")
+        grain = m.group(2).lower()
+        if grain not in _GRAINS:
+            raise UnsupportedMetricError(f"unsupported time grain {grain!r} on {ref!r}")
+
     short = ref.split("__")[-1]
     key = short.lower()
+    if kind != "Entity" and key == "metric_time":
+        agg_td = measure.get("agg_time_dimension") or (sm.get("defaults") or {}).get("agg_time_dimension")
+        if not agg_td:
+            raise UnsupportedMetricError(
+                f"semantic model {sm.get('name')!r} has no agg_time_dimension for metric_time filter"
+            )
+        element = dims.get(str(agg_td).lower()) or {"name": str(agg_td)}
+    else:
+        _check_local(ref, sm, known_entities)
+        declared = ents if kind == "Entity" else dims
+        if declared and key not in declared:
+            raise UnsupportedMetricError(
+                f"{kind}({ref!r}) is not declared on semantic model {sm.get('name')!r}"
+            )
+        element = declared.get(key) or {"name": short}
 
-    if kind in ("Dimension", "TimeDimension"):
-        if key == "metric_time":
-            agg_td = measure.get("agg_time_dimension") or (sm.get("defaults") or {}).get("agg_time_dimension")
-            if not agg_td:
-                raise UnsupportedMetricError(
-                    f"semantic model {sm.get('name')!r} has no agg_time_dimension for metric_time filter"
-                )
-            td_dim = dims.get(str(agg_td).lower())
-            return _wrap_expr(td_dim.get("expr") or td_dim["name"]) if td_dim else str(agg_td)
-        if "__" not in ref or ref.split("__")[0].lower() in ents or key in dims:
-            dim = dims.get(key)
-            if dim and dim.get("expr"):
-                return _wrap_expr(str(dim["expr"]))
-        return short
-
-    # Entity(...)
-    if "__" not in ref:
-        ent = ents.get(key)
-        if ent:
-            return _wrap_expr(str(ent.get("expr") or ent["name"]))
-    return short
+    col = _wrap_expr(str(element.get("expr") or element["name"]))
+    return _truncate(col, grain, dialect) if grain else col
 
 
-def _render_sm_filters(templates: list[str], sm: dict[str, Any], measure: dict[str, Any]) -> list[str]:
+def _render_sm_filters(
+    templates: list[str],
+    sm: dict[str, Any],
+    measure: dict[str, Any],
+    dialect: str,
+    known_entities: set[str],
+) -> list[str]:
     out: list[str] = []
     for tmpl in templates:
         rendered = _TEMPLATE_CALL_RE.sub(
-            lambda m: _resolve_template_ref(m.group(1), m.group(3), sm, measure),
+            lambda m: _resolve_template_ref(
+                m.group(1), m.group(3), m.group(4), sm, measure, dialect, known_entities
+            ),
             tmpl,
         )
         if "{" in rendered or "}" in rendered:
@@ -151,6 +206,12 @@ class Manifest:
         for sm in data.get("semantic_models", {}).values():
             for m in sm.get("measures", []):
                 self.measures[m["name"]] = (sm, m)
+        self._entity_names = {
+            e["name"].lower()
+            for sm in data.get("semantic_models", {}).values()
+            for e in sm.get("entities") or []
+            if e.get("name")
+        }
         self.metrics = {m["name"]: (uid, m) for uid, m in data.get("metrics", {}).items()}
         self._compiled_sql: dict[str, str] | None = None
         self.skipped: list[SkippedMetric] = []
@@ -185,7 +246,7 @@ class Manifest:
         if fill_nulls_with is not None:
             agg = f"COALESCE({agg}, {_format_fill_literal(fill_nulls_with)})"
         raw_templates = _raw_filter_templates(m.get("filter")) + extra_filter_templates
-        filters = _render_sm_filters(raw_templates, sm, m)
+        filters = _render_sm_filters(raw_templates, sm, m, self.dialect, self._entity_names)
         where = f" WHERE {' AND '.join(f'({x})' for x in filters)}" if filters else ""
         return f"SELECT {agg} FROM {self._relation(sm)}{where}"
 
@@ -201,7 +262,7 @@ class Manifest:
         if name in _seen:
             raise UnsupportedMetricError(f"circular metric dependency at {name!r}")
         if _depth > 8:
-            raise ValueError(f"metric nesting too deep at {name}")
+            raise UnsupportedMetricError(f"metric nesting too deep at {name}")
         if name not in self.metrics:
             raise UnsupportedMetricError(f"unknown dbt metric {name!r}")
         _, metric = self.metrics[name]
@@ -267,7 +328,7 @@ class Manifest:
             in_sql = self._input_sql(mi, inherited, depth, seen)
             try:
                 in_tree = sqlglot.parse_one(in_sql, read=self.dialect)
-            except sqlglot.errors.ParseError as e:
+            except sqlglot.errors.SqlglotError as e:
                 raise UnsupportedMetricError(f"could not parse input {alias!r} of {name!r}: {e}") from e
             subqueries[key] = exp.Subquery(this=in_tree)
             aliases_in_order.append(alias)
@@ -283,7 +344,7 @@ class Manifest:
             raise UnsupportedMetricError(f"derived metric {name!r} has unrendered template in expr: {expr_str!r}")
         try:
             expr_tree = sqlglot.parse_one(expr_str, read=self.dialect)
-        except sqlglot.errors.ParseError as e:
+        except sqlglot.errors.SqlglotError as e:
             raise UnsupportedMetricError(f"could not parse expr of derived metric {name!r}: {e}") from e
         if isinstance(expr_tree, (exp.Select, exp.SetOperation)):
             raise UnsupportedMetricError(f"derived metric {name!r} expr must be a scalar expression, not a query")
@@ -355,7 +416,7 @@ class Manifest:
                 sql = self.metric_sql(name)
                 sqlglot.parse_one(sql, read=self.dialect)
                 compiled[name] = sql
-            except (UnsupportedMetricError, sqlglot.errors.ParseError) as e:
+            except (UnsupportedMetricError, sqlglot.errors.SqlglotError) as e:
                 skipped.append(SkippedMetric(name=name, unique_id=uid, metric_type=mtype, reason=str(e)))
         self._compiled_sql = compiled
         self.skipped = skipped

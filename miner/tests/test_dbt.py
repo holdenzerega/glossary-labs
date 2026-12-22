@@ -7,6 +7,7 @@ from pathlib import Path
 
 import duckdb
 import pytest
+import sqlglot
 
 from glossary_miner.cli import main as cli_main
 from glossary_miner.cli import mine
@@ -362,3 +363,120 @@ def test_unsupported_dbt_metrics_are_skipped_without_aborting_run(tmp_path):
     assert "## Skipped dbt metrics" in md
     assert "`metric.fintech.mtd_volume` (cumulative)" in md
     assert "`metric.fintech.mom_growth` (derived)" in md
+
+
+def _orders_manifest(*metrics: dict, adapter: str = "snowflake") -> dict:
+    return {
+        "metadata": {"adapter_type": adapter},
+        "semantic_models": {
+            "semantic_model.shop.orders": {
+                "name": "orders",
+                "defaults": {"agg_time_dimension": "ordered_at"},
+                "node_relation": {"relation_name": "orders"},
+                "entities": [
+                    {"name": "order", "type": "primary", "expr": "order_id"},
+                    {"name": "customer", "type": "foreign", "expr": "customer_id"},
+                ],
+                "dimensions": [
+                    {"name": "ordered_at", "type": "time"},
+                    {"name": "shipped", "type": "time", "expr": "shipped_at"},
+                    {"name": "status", "type": "categorical"},
+                ],
+                "measures": [{"name": "amt", "agg": "sum", "expr": "amount"}],
+            },
+            "semantic_model.shop.customers": {
+                "name": "customers",
+                "node_relation": {"relation_name": "customers"},
+                "entities": [{"name": "customer", "type": "primary", "expr": "customer_id"}],
+                "dimensions": [{"name": "status", "type": "categorical"}],
+                "measures": [],
+            },
+        },
+        "metrics": {f"metric.shop.{m['name']}": m for m in metrics},
+    }
+
+
+def _simple(name: str, filter_: str | None = None) -> dict:
+    return {"name": name, "type": "simple", "filter": filter_, "type_params": {"measure": "amt"}}
+
+
+@pytest.mark.parametrize(
+    "ref",
+    [
+        "Dimension('customer__status')",  # `orders` has its own `status`, which must not be used
+        "Dimension('customer__region')",
+        "Dimension('order__customer__status')",
+        "Dimension('order__status', entity_path=['customer'])",
+        "Entity('customer__account')",
+    ],
+)
+def test_filters_that_need_a_join_are_rejected(ref):
+    m = Manifest(_orders_manifest(_simple("x", "{{ " + ref + " }} = 'open'")))
+    with pytest.raises(UnsupportedMetricError):
+        m.metric_sql("x")
+
+
+@pytest.mark.parametrize(
+    "ref, column",
+    [
+        ("Dimension('order__status')", "status"),
+        ("Dimension('status')", "status"),
+        ("Entity('customer')", "customer_id"),
+        ("Entity('order__customer')", "customer_id"),
+        ("TimeDimension('order__shipped')", "shipped_at"),
+    ],
+)
+def test_local_filter_references_resolve_to_columns(ref, column):
+    m = Manifest(_orders_manifest(_simple("x", "{{ " + ref + " }} IS NOT NULL")))
+    assert m.metric_sql("x") == f"SELECT SUM(amount) FROM orders WHERE ({column} IS NOT NULL)"
+
+
+@pytest.mark.parametrize(
+    "ref, op, expected",
+    [
+        ("TimeDimension('order__shipped', 'month')", "= '2026-10-01'", 300.0),
+        ("TimeDimension('order__shipped', time_granularity_name='MONTH')", "= '2026-10-01'", 300.0),
+        ("TimeDimension('metric_time', 'month')", "= '2026-10-01'", 300.0),
+        # Shipped at 15:00 on the last day: only a day-truncated comparison keeps it.
+        ("TimeDimension('order__shipped', 'day')", "<= '2026-10-20'", 300.0),
+    ],
+)
+@pytest.mark.parametrize("adapter", ["snowflake", "bigquery"])
+def test_time_dimension_grain_truncates(ref, op, expected, adapter):
+    con = duckdb.connect()
+    con.execute(
+        """
+        CREATE TABLE orders (order_id INT, ordered_at DATE, shipped_at TIMESTAMP, amount DOUBLE);
+        INSERT INTO orders VALUES
+            (1, DATE '2026-10-05', TIMESTAMP '2026-10-20 15:00:00', 100),
+            (2, DATE '2026-10-06', TIMESTAMP '2026-10-01 00:00:00', 200),
+            (3, DATE '2026-11-06', TIMESTAMP '2026-11-09 00:00:00', 5000);
+        """
+    )
+    m = Manifest(_orders_manifest(_simple("x", "{{ " + ref + " }} " + op), adapter=adapter))
+    sql = sqlglot.transpile(m.metric_sql("x"), read=adapter, write="duckdb")[0]
+    assert con.execute(sql).fetchone()[0] == expected
+
+
+def test_unknown_time_grain_is_rejected():
+    m = Manifest(_orders_manifest(_simple("x", "{{ TimeDimension('metric_time', 'fiscal_week') }} = '2026-10-01'")))
+    with pytest.raises(UnsupportedMetricError, match="fiscal_week"):
+        m.metric_sql("x")
+
+
+def test_deep_nesting_and_untokenizable_sql_are_skipped_without_aborting():
+    chain = [
+        {"name": f"l{i}", "type": "derived", "type_params": {"expr": prev, "metrics": [prev]}}
+        for i in range(12)
+        for prev in [f"l{i - 1}" if i else "good"]
+    ]
+    bad_expr = {"name": "bad_expr", "type": "derived", "type_params": {"expr": "good || 'abc", "metrics": ["good"]}}
+    bad_filter = _simple("bad_filter", "{{ Dimension('order__status') }} = 'open")
+    m = Manifest(_orders_manifest(_simple("good"), *chain, bad_expr, bad_filter))
+
+    m.seed_ontology(load_ontology())
+
+    skipped = {s.name: s.reason for s in m.skipped}
+    assert {"bad_expr", "bad_filter", "l11"} <= set(skipped)
+    assert "nesting too deep" in skipped["l11"]
+    assert not {"good", "l0"} & set(skipped)
