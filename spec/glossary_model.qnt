@@ -4,7 +4,8 @@
 //
 // Models the verification universe from docs/spec.md:
 //   - 2 writers (`w1`, `w2`) with lease failover and deposed-writer fencing checks
-//   - 2 human stewards on distinct teams (`steward_a` on TeamA, `steward_b` on TeamB)
+//   - 3 human stewards (`steward_a` and `steward_c` on TeamA, `steward_b` on TeamB), so quorum
+//     is exercised with both same-team and distinct-team pairs
 //   - 2 human tenant admins (`admin_1`, `admin_2`) for two-person erasure & policy governance
 //   - 2 AI agents (`agent_regulated` requiring Certified, `agent_analyst` allowing Source-Anchored)
 //   - 1 deterministic system sync/miner principal (`system_sync`)
@@ -17,6 +18,7 @@
 
 module glossary_model {
   import glossary_core.* from "./glossary_core"
+  import glossary_invariants.* from "./glossary_invariants"
 
   pure val WRITERS: Set[str] = Set("w1", "w2")
   pure val TERMS: Set[str] = Set("t_std", "t_crit")
@@ -29,6 +31,7 @@ module glossary_model {
   pure val INITIAL_PRINCIPALS: str -> Principal = Map(
     "steward_a" -> { id: "steward_a", role: StewardRole, team: TeamA, home_scope: TeamAScope, is_human: true },
     "steward_b" -> { id: "steward_b", role: StewardRole, team: TeamB, home_scope: OrgScope, is_human: true },
+    "steward_c" -> { id: "steward_c", role: StewardRole, team: TeamA, home_scope: OrgScope, is_human: true },
     "admin_1" -> { id: "admin_1", role: AdminRole, team: TeamA, home_scope: OrgScope, is_human: true },
     "admin_2" -> { id: "admin_2", role: AdminRole, team: TeamB, home_scope: OrgScope, is_human: true },
     "agent_regulated" -> { id: "agent_regulated", role: RegulatedAgentRole, team: TeamA, home_scope: TeamAScope, is_human: false },
@@ -39,6 +42,7 @@ module glossary_model {
   pure val ALL_ACTORS: Set[str] = Set(
     "steward_a",
     "steward_b",
+    "steward_c",
     "admin_1",
     "admin_2",
     "agent_regulated",
@@ -74,6 +78,7 @@ module glossary_model {
     erased_terms: Set(),
     erased_sources: Set(),
     pending_term_erasures: Map(),
+    pending_source_erasures: Map(),
     erasure_checkpoints: Map(),
     col_epochs: Map(
       "col_1" -> 1,
@@ -83,13 +88,13 @@ module glossary_model {
     next_ver_id: 1,
     log_entries: Map(),
     log_len: 0,
-    head_hash: 0,
+    head_hash: GENESIS_HASH,
   }
 
   type TraceStep =
     | InitStep
     | LeaseFailoverStep(str)
-    | CommandStep({ cmd: Command, accepted: bool, rejection: Rejection })
+    | CommandStep({ cmd: Command, authorized: bool, accepted: bool, rejection: Rejection })
 
   var core: CoreState
   var last_step: TraceStep
@@ -97,7 +102,7 @@ module glossary_model {
   var ghost_erased_terms: Set[str]
   var ghost_erased_sources: Set[str]
   var ghost_erased_versions: Set[int]
-  var ghost_log_hashes: int -> int
+  var ghost_log_hashes: int -> Digest
 
   pure def erased_vids_in(st: CoreState): Set[int] =
     st.versions.keys().filter(vid => {
@@ -105,15 +110,17 @@ module glossary_model {
       v.status == ErasedStatus or v.readable_payload == ErasedPayload
     })
 
-  pure def log_hashes_in(st: CoreState): (int -> int) =
+  pure def log_hashes_in(st: CoreState): (int -> Digest) =
     st.log_entries.keys().mapBy(seq => st.log_entries.get(seq).entry_hash)
 
   action record_apply(cmd: Command): bool = {
     val res = apply(core, cmd)
+    // Independent role-table verdict in the pre-state, compared with the outcome by AuthorizedTransitions.
+    val authorized = command_authorized(core, cmd.actor_id, cmd.op)
     match res {
       | Accepted(next_st) => all {
           core' = next_st,
-          last_step' = CommandStep({ cmd: cmd, accepted: true, rejection: NoRejection }),
+          last_step' = CommandStep({ cmd: cmd, authorized: authorized, accepted: true, rejection: NoRejection }),
           ghost_erased_terms' = ghost_erased_terms.union(next_st.erased_terms),
           ghost_erased_sources' = ghost_erased_sources.union(next_st.erased_sources),
           ghost_erased_versions' = ghost_erased_versions.union(erased_vids_in(next_st)),
@@ -121,7 +128,7 @@ module glossary_model {
         }
       | Rejected(r) => all {
           core' = r.unchanged,
-          last_step' = CommandStep({ cmd: cmd, accepted: false, rejection: r.reason }),
+          last_step' = CommandStep({ cmd: cmd, authorized: authorized, accepted: false, rejection: r.reason }),
           ghost_erased_terms' = ghost_erased_terms,
           ghost_erased_sources' = ghost_erased_sources,
           ghost_erased_versions' = ghost_erased_versions,
@@ -242,6 +249,26 @@ module glossary_model {
     record_apply(active_cmd(core, actor, op)),
   }
 
+  // Moves one version towards certification with an actor whose role fits. Uniformly random
+  // (actor, operation) pairs almost never line up four in a row, so without this step random
+  // traces hardly ever reach a Certified version, let alone what happens after one.
+  action step_guided_certification = all {
+    core.versions.keys().size() > 0,
+    nondet vid = core.versions.keys().oneOf()
+    nondet steward = Set("steward_a", "steward_b", "steward_c").oneOf()
+    val op =
+      if (core.versions.get(vid).status == InReviewStatus) SignCertification(vid)
+      else RequestReview(vid)
+    record_apply(active_cmd(core, steward, op)),
+  }
+
+  // Likewise for two-person erasure, which needs both admins to name the same target.
+  action step_guided_erasure = {
+    nondet admin = Set("admin_1", "admin_2").oneOf()
+    nondet op = Set(ApproveTermErasure("t_std"), ApproveTermErasure("t_crit"), ApproveSourceErasure("src_dbt")).oneOf()
+    record_apply(active_cmd(core, admin, op))
+  }
+
   action step_schema_diff = {
     nondet actor = Set("system_sync", "steward_a").oneOf()
     nondet changed = COL_SUBSETS.oneOf()
@@ -256,7 +283,7 @@ module glossary_model {
     nondet allow_draft = Set(true, false).oneOf()
     nondet op = Set(
       ApproveTermErasure(term_id),
-      EraseSource(source_id),
+      ApproveSourceErasure(source_id),
       RevokePrincipal(target),
       SetAnalystDraftPolicy(allow_draft)
     ).oneOf()
@@ -269,6 +296,11 @@ module glossary_model {
     step_propose_draft,
     step_propose_source_anchored,
     step_version_lifecycle,
+    step_guided_certification,
+    // Listed more than once to weight it: `any` picks uniformly among its enabled branches.
+    step_guided_certification,
+    step_guided_certification,
+    step_guided_erasure,
     step_schema_diff,
     step_erasure_and_policy,
   }
@@ -340,7 +372,8 @@ module glossary_model {
   //    - Regulated agents never receive anything below CertifiedTier.
   //    - Analyst agents never receive DraftTier when `analyst_allows_draft == false`.
   //    - Revoked principals are always denied on reads and rejected on writes.
-  //    - Every committed log entry was authored by a known principal with a role capable of writes.
+  //    - Every accepted command came from an unrevoked actor whose role permits it, judged by the
+  //      independent role table in `glossary_invariants`.
   val AuthorizedTransitions: bool = {
     val regulated_ok = TERMS.forall(t =>
       match serve_term(core, "agent_regulated", t) {
@@ -363,11 +396,7 @@ module glossary_model {
     )
     val last_cmd_authorized = match last_step {
       | CommandStep(cs) =>
-        if (cs.accepted) {
-          core.principals.keys().contains(cs.cmd.actor_id)
-        } else {
-          true
-        }
+        cs.accepted implies cs.authorized
       | _ => true
     }
     regulated_ok and analyst_ok and revoked_denied and last_cmd_authorized
@@ -427,7 +456,7 @@ module glossary_model {
   val LogMonotonic: bool = {
     val domain_contiguous =
       if (core.log_len == 0) {
-        core.log_entries.keys().size() == 0 and core.head_hash == 0
+        core.log_entries.keys().size() == 0 and core.head_hash == GENESIS_HASH
       } else {
         core.log_entries.keys().contains(core.log_len)
           and core.head_hash == core.log_entries.get(core.log_len).entry_hash
@@ -439,17 +468,16 @@ module glossary_model {
         false
       } else {
         val e = core.log_entries.get(seq)
-        val expected_prev = if (seq == 1) 0 else core.log_entries.get(seq - 1).entry_hash
+        val expected_prev = if (seq == 1) GENESIS_HASH else core.log_entries.get(seq - 1).entry_hash
         val epoch_monotonic =
-          if (seq == 1) (e.lease_epoch >= 1)
-          else (e.lease_epoch >= core.log_entries.get(seq - 1).lease_epoch)
-        val hash_matches =
-          e.entry_hash == next_entry_hash(seq, expected_prev, e.lease_epoch, e.cmd_tag, e.payload_commitment)
-        e.seq == seq
+          if (seq == 1) (e.body.lease_epoch >= 1)
+          else (e.body.lease_epoch >= core.log_entries.get(seq - 1).body.lease_epoch)
+        val hash_matches = e.entry_hash == next_entry_hash(expected_prev, e.body)
+        e.body.seq == seq
           and e.prev_hash == expected_prev
           and epoch_monotonic
           and hash_matches
-          and e.lease_epoch <= core.lease_epoch
+          and e.body.lease_epoch <= core.lease_epoch
       }
     })
     val prefix_immutable = ghost_log_hashes.keys().forall(seq =>
@@ -468,6 +496,15 @@ module glossary_model {
     domain_contiguous and entries_valid and prefix_immutable and stale_fenced
   }
 
+  // 8. Scope overrides never hide an org Certified definition behind a lower tier.
+  val CertifiedNotShadowed: bool = org_certified_not_shadowed(core)
+
+  // 9. A superseded or older definition cannot come back through a stale review.
+  val SingleCertifiedLineage: bool = single_certified_lineage(core)
+
+  // 10. Term and source erasure both need two distinct human admins.
+  val TwoPersonErasure: bool = erasures_two_person(core)
+
   // Combined safety invariant for `quint run` and `quint verify`.
   val AllInvariants: bool =
     UniqueCertified
@@ -477,4 +514,29 @@ module glossary_model {
       and ErasureIsFinal
       and NoResurrection
       and LogMonotonic
+      and CertifiedNotShadowed
+      and SingleCertifiedLineage
+      and TwoPersonErasure
+
+  // -------------------------------------------------------------------------
+  // Reachability witnesses: CI fails if any of these is never observed, because an invariant
+  // that holds only since its interesting states are unreachable proves nothing.
+  // -------------------------------------------------------------------------
+
+  def some_certified(status: VersionStatus): bool =
+    core.versions.keys().exists(vid => {
+      val v = core.versions.get(vid)
+      v.tier == CertifiedTier and v.status == status
+    })
+
+  val ReachesHighBlastCertified: bool =
+    core.versions.keys().exists(vid => {
+      val v = core.versions.get(vid)
+      core.term_blast.get(v.term_id) == HighBlast and is_active_certified(v)
+    })
+  val ReachesCertifiedSuperseded: bool = some_certified(SupersededStatus)
+  val ReachesCertifiedDrifted: bool = some_certified(DriftedStatus)
+  val ReachesCertifiedErased: bool = some_certified(ErasedStatus)
+  val ReachesCertifiedDeprecated: bool = some_certified(DeprecatedStatus)
+  val ReachesSourceErased: bool = core.erased_sources.size() > 0
 }

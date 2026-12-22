@@ -76,19 +76,6 @@ module glossary_core {
     analyst_allows_draft: bool,
   }
 
-  // Hash-chained log entry. Commits only to salted ciphertext/payload commitments, never
-  // plaintext, so key destruction never breaks replay or checkpoint verification.
-  type LogEntry = {
-    seq: int,
-    prev_hash: int,
-    entry_hash: int,
-    lease_epoch: int,
-    writer_id: str,
-    actor_id: str,
-    cmd_tag: int,
-    payload_commitment: int,
-  }
-
   type CmdOp =
     | ProposeDraft({
         term_id: str,
@@ -113,14 +100,37 @@ module glossary_core {
     | ReinstateVersion(int)
     | ApplySchemaDiff(Set[str])
     | ApproveTermErasure(str)
-    | EraseSource(str)
+    | ApproveSourceErasure(str)
     | RevokePrincipal(str)
     | SetAnalystDraftPolicy(bool)
+
+  // Everything one log entry commits to: who wrote it, who asked for it, and the full operation
+  // including its target. Operations carry only ids and salted payload commitments, never
+  // plaintext, so key destruction never breaks replay or checkpoint verification.
+  type LogBody = {
+    seq: int,
+    lease_epoch: int,
+    writer_id: str,
+    actor_id: str,
+    op: CmdOp,
+    payload_commitment: int,
+  }
+
+  // Ideal (collision-free) hash: the digest of a chain is modelled as the sequence of bodies it
+  // commits to, so two digests are equal iff their whole histories are. The Rust core computes
+  // `H(prev_hash || encode(body))` over the same fields with a real hash function.
+  type Digest = List[LogBody]
+
+  type LogEntry = {
+    body: LogBody,
+    prev_hash: Digest,
+    entry_hash: Digest,
+  }
 
   type Command = {
     writer_id: str,
     lease_epoch: int,
-    expected_prev_hash: int,
+    expected_prev_hash: Digest,
     actor_id: str,
     op: CmdOp,
   }
@@ -131,6 +141,7 @@ module glossary_core {
     | UnknownActor
     | Unauthorized
     | UnknownTerm
+    | UnknownSource
     | UnknownVersion
     | InvalidTransition
     | TermErased
@@ -156,13 +167,14 @@ module glossary_core {
     erased_terms: Set[str],
     erased_sources: Set[str],
     pending_term_erasures: str -> Set[str],
+    pending_source_erasures: str -> Set[str],
     erasure_checkpoints: str -> int,
     col_epochs: str -> int,
     versions: int -> TermVersion,
     next_ver_id: int,
     log_entries: int -> LogEntry,
     log_len: int,
-    head_hash: int,
+    head_hash: Digest,
   }
 
   type ApplyResult =
@@ -210,7 +222,7 @@ module glossary_core {
           actor.role == SystemRole
         | ApproveTermErasure(_) =>
           actor.is_human and actor.role == AdminRole
-        | EraseSource(_) =>
+        | ApproveSourceErasure(_) =>
           actor.is_human and actor.role == AdminRole
         | RevokePrincipal(_) =>
           actor.is_human and actor.role == AdminRole
@@ -273,34 +285,23 @@ module glossary_core {
     }
   }
 
-  // Linear integer hash step (QF_LIA-friendly for Apalache SMT and overflow-safe in Rust).
-  pure def next_entry_hash(
-    seq: int,
-    prev_hash: int,
-    lease_epoch: int,
-    cmd_tag: int,
-    commitment: int
-  ): int =
-    prev_hash + (seq * 1009) + (lease_epoch * 97) + (cmd_tag * 13) + commitment + 7
+  pure val GENESIS_HASH: Digest = []
 
-  pure def append_log(
-    st: CoreState,
-    cmd: Command,
-    cmd_tag: int,
-    commitment: int
-  ): CoreState = {
+  pure def next_entry_hash(prev_hash: Digest, body: LogBody): Digest =
+    prev_hash.append(body)
+
+  pure def append_log(st: CoreState, cmd: Command, commitment: int): CoreState = {
     val seq = st.log_len + 1
-    val h = next_entry_hash(seq, st.head_hash, cmd.lease_epoch, cmd_tag, commitment)
-    val entry: LogEntry = {
+    val body: LogBody = {
       seq: seq,
-      prev_hash: st.head_hash,
-      entry_hash: h,
       lease_epoch: cmd.lease_epoch,
       writer_id: cmd.writer_id,
       actor_id: cmd.actor_id,
-      cmd_tag: cmd_tag,
+      op: cmd.op,
       payload_commitment: commitment,
     }
+    val h = next_entry_hash(st.head_hash, body)
+    val entry: LogEntry = { body: body, prev_hash: st.head_hash, entry_hash: h }
     {
       ...st,
       log_entries: st.log_entries.put(seq, entry),
@@ -316,7 +317,10 @@ module glossary_core {
     lease_epoch: st.lease_epoch + 1,
   }
 
-  // Supersede older governed (Source-Anchored or Certified) versions in the same (term, scope).
+  // Supersede governed (Source-Anchored or Certified) versions in the same (term, scope).
+  // Versions back in review are included, otherwise signing one later would replace the newer
+  // definition: a previously Certified version always, a Source-Anchored one only when it is older
+  // than `except_vid`. Draft-tier and newer Source-Anchored candidates stay in review.
   pure def supersede_governed(
     versions: int -> TermVersion,
     term_id: str,
@@ -329,12 +333,21 @@ module glossary_core {
       val tier_matches =
         if (include_certified) Set(CertifiedTier, SourceAnchoredTier).contains(v.tier)
         else (v.tier == SourceAnchoredTier)
-      val status_matches = Set(ActiveStatus, DriftedStatus).contains(v.status)
+      val status_matches =
+        Set(ActiveStatus, DriftedStatus).contains(v.status)
+          or (v.status == InReviewStatus and (v.tier == CertifiedTier or vid < except_vid))
       if (vid != except_vid and v.term_id == term_id and v.scope == scope and tier_matches and status_matches) {
         acc.put(vid, { ...v, status: SupersededStatus })
       } else {
         acc
       }
+    })
+
+  // Admins whose erasure approval currently counts: `existing` plus `actor_id`, minus anyone revoked.
+  pure def live_erasure_approvers(st: CoreState, existing: Set[str], actor_id: str): Set[str] =
+    existing.union(Set(actor_id)).filter(aid => {
+      val p = st.principals.get(aid)
+      p.is_human and p.role == AdminRole and not(st.policy.revoked.contains(aid))
     })
 
   // Pure core transition function `apply(state, command)`.
@@ -358,6 +371,8 @@ module glossary_core {
               Rejected({ reason: UnknownTerm, unchanged: st })
             } else if (st.erased_terms.contains(p.term_id) or st.term_keys.get(p.term_id) == RevokedKey) {
               Rejected({ reason: TermErased, unchanged: st })
+            } else if (not(st.source_keys.keys().contains(p.source_id))) {
+              Rejected({ reason: UnknownSource, unchanged: st })
             } else if (st.erased_sources.contains(p.source_id) or st.source_keys.get(p.source_id) == RevokedKey) {
               Rejected({ reason: SourceErased, unchanged: st })
             } else if (not(p.referenced_cols.subseteq(st.col_epochs.keys())) or p.payload_commitment < 0) {
@@ -379,7 +394,7 @@ module glossary_core {
                 approvals: Set(),
               }
               val st1 = { ...st, versions: st.versions.put(vid, ver), next_ver_id: vid + 1 }
-              Accepted(append_log(st1, cmd, 1, p.payload_commitment))
+              Accepted(append_log(st1, cmd, p.payload_commitment))
             }
 
           | ProposeSourceAnchored(p) =>
@@ -387,6 +402,8 @@ module glossary_core {
               Rejected({ reason: UnknownTerm, unchanged: st })
             } else if (st.erased_terms.contains(p.term_id) or st.term_keys.get(p.term_id) == RevokedKey) {
               Rejected({ reason: TermErased, unchanged: st })
+            } else if (not(st.source_keys.keys().contains(p.source_id))) {
+              Rejected({ reason: UnknownSource, unchanged: st })
             } else if (st.erased_sources.contains(p.source_id) or st.source_keys.get(p.source_id) == RevokedKey) {
               Rejected({ reason: SourceErased, unchanged: st })
             } else if (not(p.referenced_cols.subseteq(st.col_epochs.keys())) or p.payload_commitment < 0) {
@@ -409,7 +426,7 @@ module glossary_core {
               }
               val superseded = supersede_governed(st.versions, p.term_id, p.scope, vid, false)
               val st1 = { ...st, versions: superseded.put(vid, ver), next_ver_id: vid + 1 }
-              Accepted(append_log(st1, cmd, 2, p.payload_commitment))
+              Accepted(append_log(st1, cmd, p.payload_commitment))
             }
 
           | RequestReview(vid) =>
@@ -430,7 +447,7 @@ module glossary_core {
                 or v.status == DriftedStatus
               ) {
                 val st1 = { ...st, versions: st.versions.put(vid, { ...v, status: InReviewStatus }) }
-                Accepted(append_log(st1, cmd, 3, v.payload_commitment))
+                Accepted(append_log(st1, cmd, v.payload_commitment))
               } else {
                 Rejected({ reason: InvalidTransition, unchanged: st })
               }
@@ -468,10 +485,10 @@ module glossary_core {
                   }
                   val superseded = supersede_governed(st.versions, v.term_id, v.scope, vid, true)
                   val st1 = { ...st, versions: superseded.put(vid, certified_v) }
-                  Accepted(append_log(st1, cmd, 4, v.payload_commitment))
+                  Accepted(append_log(st1, cmd, v.payload_commitment))
                 } else {
                   val st1 = { ...st, versions: st.versions.put(vid, { ...v, approvals: next_sigs }) }
-                  Accepted(append_log(st1, cmd, 4, v.payload_commitment))
+                  Accepted(append_log(st1, cmd, v.payload_commitment))
                 }
               }
             }
@@ -488,7 +505,7 @@ module glossary_core {
                 Rejected({ reason: InvalidTransition, unchanged: st })
               } else {
                 val st1 = { ...st, versions: st.versions.put(vid, { ...v, status: RejectedStatus }) }
-                Accepted(append_log(st1, cmd, 5, v.payload_commitment))
+                Accepted(append_log(st1, cmd, v.payload_commitment))
               }
             }
 
@@ -510,7 +527,7 @@ module glossary_core {
                   approvals: Set(),
                 }
                 val st1 = { ...st, versions: st.versions.put(vid, updated) }
-                Accepted(append_log(st1, cmd, 6, v.payload_commitment))
+                Accepted(append_log(st1, cmd, v.payload_commitment))
               }
             }
 
@@ -536,7 +553,7 @@ module glossary_core {
                   approvals: Set(),
                 }
                 val st1 = { ...st, versions: st.versions.put(vid, updated) }
-                Accepted(append_log(st1, cmd, 7, v.payload_commitment))
+                Accepted(append_log(st1, cmd, v.payload_commitment))
               }
             }
 
@@ -551,7 +568,7 @@ module glossary_core {
                 v.tier == CertifiedTier and Set(ActiveStatus, DriftedStatus, InReviewStatus).contains(v.status)
               ) {
                 val st1 = { ...st, versions: st.versions.put(vid, { ...v, status: DeprecatedStatus }) }
-                Accepted(append_log(st1, cmd, 8, v.payload_commitment))
+                Accepted(append_log(st1, cmd, v.payload_commitment))
               } else {
                 Rejected({ reason: InvalidTransition, unchanged: st })
               }
@@ -583,7 +600,7 @@ module glossary_core {
                   val reinstated: TermVersion = { ...v, status: ActiveStatus, approvals: next_sigs }
                   val superseded = supersede_governed(st.versions, v.term_id, v.scope, vid, true)
                   val st1 = { ...st, versions: superseded.put(vid, reinstated) }
-                  Accepted(append_log(st1, cmd, 9, v.payload_commitment))
+                  Accepted(append_log(st1, cmd, v.payload_commitment))
                 }
               }
             }
@@ -604,7 +621,7 @@ module glossary_core {
                 }
               })
               val st1 = { ...st, col_epochs: next_cols, versions: next_versions }
-              Accepted(append_log(st1, cmd, 10, changed_cols.size()))
+              Accepted(append_log(st1, cmd, changed_cols.size()))
             }
 
           | ApproveTermErasure(term_id) =>
@@ -616,10 +633,7 @@ module glossary_core {
               val existing =
                 if (st.pending_term_erasures.keys().contains(term_id)) st.pending_term_erasures.get(term_id)
                 else Set()
-              val active_admins = existing.union(Set(actor.id)).filter(aid => {
-                val p = st.principals.get(aid)
-                p.is_human and p.role == AdminRole and not(st.policy.revoked.contains(aid))
-              })
+              val active_admins = live_erasure_approvers(st, existing, actor.id)
               if (active_admins.size() >= 2) {
                 val wiped = st.versions.keys().fold(st.versions, (acc, vid) => {
                   val v = acc.get(vid)
@@ -638,39 +652,49 @@ module glossary_core {
                   erasure_checkpoints: st.erasure_checkpoints.put(term_id, ckpt_seq),
                   versions: wiped,
                 }
-                Accepted(append_log(st1, cmd, 11, 0))
+                Accepted(append_log(st1, cmd, 0))
               } else {
                 val st1 = {
                   ...st,
                   pending_term_erasures: st.pending_term_erasures.put(term_id, active_admins),
                 }
-                Accepted(append_log(st1, cmd, 11, 0))
+                Accepted(append_log(st1, cmd, 0))
               }
             }
 
-          | EraseSource(source_id) =>
+          | ApproveSourceErasure(source_id) =>
             if (not(st.source_keys.keys().contains(source_id))) {
-              Rejected({ reason: InvalidTransition, unchanged: st })
+              Rejected({ reason: UnknownSource, unchanged: st })
             } else if (st.erased_sources.contains(source_id)) {
               Rejected({ reason: SourceErased, unchanged: st })
             } else {
-              // Revoking a source key erases every uncertified (Draft or Source-Anchored) version
-              // citing that source; human-certified versions survive under their term key.
-              val wiped = st.versions.keys().fold(st.versions, (acc, vid) => {
-                val v = acc.get(vid)
-                if (v.source_id == source_id and v.tier != CertifiedTier) {
-                  acc.put(vid, { ...v, status: ErasedStatus, readable_payload: ErasedPayload })
-                } else {
-                  acc
+              val existing =
+                if (st.pending_source_erasures.keys().contains(source_id)) st.pending_source_erasures.get(source_id)
+                else Set()
+              val active_admins = live_erasure_approvers(st, existing, actor.id)
+              val pending = st.pending_source_erasures.put(source_id, active_admins)
+              if (active_admins.size() >= 2) {
+                // Revoking a source key erases every uncertified (Draft or Source-Anchored) version
+                // citing that source; human-certified versions survive under their term key.
+                val wiped = st.versions.keys().fold(st.versions, (acc, vid) => {
+                  val v = acc.get(vid)
+                  if (v.source_id == source_id and v.tier != CertifiedTier) {
+                    acc.put(vid, { ...v, status: ErasedStatus, readable_payload: ErasedPayload })
+                  } else {
+                    acc
+                  }
+                })
+                val st1 = {
+                  ...st,
+                  source_keys: st.source_keys.put(source_id, RevokedKey),
+                  erased_sources: st.erased_sources.union(Set(source_id)),
+                  pending_source_erasures: pending,
+                  versions: wiped,
                 }
-              })
-              val st1 = {
-                ...st,
-                source_keys: st.source_keys.put(source_id, RevokedKey),
-                erased_sources: st.erased_sources.union(Set(source_id)),
-                versions: wiped,
+                Accepted(append_log(st1, cmd, 0))
+              } else {
+                Accepted(append_log({ ...st, pending_source_erasures: pending }, cmd, 0))
               }
-              Accepted(append_log(st1, cmd, 12, 0))
             }
 
           | RevokePrincipal(target_id) =>
@@ -683,7 +707,7 @@ module glossary_core {
                 revoked: st.policy.revoked.union(Set(target_id)),
               }
               val st1 = { ...st, policy: next_policy }
-              Accepted(append_log(st1, cmd, 13, next_policy.policy_epoch))
+              Accepted(append_log(st1, cmd, next_policy.policy_epoch))
             }
 
           | SetAnalystDraftPolicy(allow_draft) =>
@@ -693,7 +717,7 @@ module glossary_core {
               analyst_allows_draft: allow_draft,
             }
             val st1 = { ...st, policy: next_policy }
-            Accepted(append_log(st1, cmd, 14, next_policy.policy_epoch))
+            Accepted(append_log(st1, cmd, next_policy.policy_epoch))
         }
       }
     }
@@ -749,10 +773,10 @@ module glossary_core {
   pure def serve_term(st: CoreState, caller_id: str, term_id: str): ReadOutcome = {
     if (not(st.principals.keys().contains(caller_id)) or st.policy.revoked.contains(caller_id)) {
       DeniedPrincipal
-    } else if (st.erased_terms.contains(term_id) or st.term_keys.get(term_id) == RevokedKey) {
-      ErasedOutcome
     } else if (not(st.term_blast.keys().contains(term_id))) {
       NotFound
+    } else if (st.erased_terms.contains(term_id) or st.term_keys.get(term_id) == RevokedKey) {
+      ErasedOutcome
     } else {
       val caller = st.principals.get(caller_id)
       val floor = min_tier_for_role(st.policy, caller.role)
@@ -770,9 +794,14 @@ module glossary_core {
         // Never silently fall back to OrgScope when a team's Certified override has drifted.
         NotCertified
       } else {
-        val chosen_vid =
-          if (team_vid != 0) team_vid
-          else best_active_vid_in_scope(st, term_id, OrgScope, floor)
+        // A team version overrides the org default only at the same or a higher tier, so an
+        // unreviewed team Draft or Source-Anchored version never hides an org Certified one.
+        val org_vid = best_active_vid_in_scope(st, term_id, OrgScope, floor)
+        val team_wins =
+          team_vid != 0
+            and (org_vid == 0
+              or tier_rank(st.versions.get(team_vid).tier) >= tier_rank(st.versions.get(org_vid).tier))
+        val chosen_vid = if (team_wins) team_vid else org_vid
         if (chosen_vid == 0) {
           if (has_any_non_erased_version(st, term_id)) NotCertified else NotFound
         } else {

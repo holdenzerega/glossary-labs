@@ -50,6 +50,7 @@ jobs:
       - name: Typecheck Quint modules
         run: |
           quint typecheck spec/glossary_core.qnt
+          quint typecheck spec/glossary_invariants.qnt
           quint typecheck spec/glossary_model.qnt
           quint typecheck spec/glossary_verify.qnt
           quint typecheck spec/glossary_tests.qnt
@@ -59,10 +60,18 @@ jobs:
         run: |
           quint run spec/glossary_model.qnt --backend=rust --max-samples=10000 --max-steps=20 \
             --invariants UniqueCertified HumanCertifies DriftBlocksCertified \
-                         AuthorizedTransitions ErasureIsFinal NoResurrection LogMonotonic
+                         AuthorizedTransitions ErasureIsFinal NoResurrection LogMonotonic \
+                         CertifiedNotShadowed SingleCertifiedLineage TwoPersonErasure \
+            --witnesses ReachesHighBlastCertified ReachesCertifiedSuperseded ReachesCertifiedDrifted \
+                        ReachesCertifiedErased ReachesCertifiedDeprecated ReachesSourceErased | tee /tmp/sim.log
+          # The traces only count if they reach the states the invariants are about.
+          test "$(grep -c 'was observed in' /tmp/sim.log)" -eq 6
+          if grep 'was observed in 0 trace' /tmp/sim.log; then exit 1; fi
           mkdir -p out/itf
           quint run spec/glossary_model.qnt --backend=rust --max-samples=10 --n-traces=5 \
             --max-steps=15 --out-itf='out/itf/trace_{seq}.itf.json' --invariant=AllInvariants
           test -s out/itf/trace_0.itf.json
       - name: Exhaustive TLC bounded model check
         run: quint verify spec/glossary_verify.qnt --backend=tlc --invariant=AllInvariants
+      - name: Check that the TLC bounds reach the interesting states
+        run: spec/check_reachability.sh
