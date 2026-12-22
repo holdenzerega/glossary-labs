@@ -10,6 +10,7 @@
 pub mod itf;
 pub mod kernel;
 pub mod policy;
+pub mod postgres_store;
 pub mod receipt;
 pub mod storage;
 pub mod types;

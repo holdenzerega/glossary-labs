@@ -81,6 +81,20 @@ jobs:
 
   core:
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: glossary_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U postgres -d glossary_test"
+          --health-interval=2s
+          --health-timeout=5s
+          --health-retries=15
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -93,7 +107,10 @@ jobs:
         run: cargo fmt --manifest-path core/Cargo.toml --check
       - name: Clippy lint check
         run: cargo clippy --manifest-path core/Cargo.toml --all-targets -- -D warnings
-      - name: Unit, Cedar policy, Merkle receipt, RLS storage, and proptest suite
+      - name: Unit, Cedar policy, Merkle receipt, live Postgres 17 RLS/erasure, and proptest suite
+        env:
+          GLOSSARY_TEST_POSTGRES_URL: "postgres://postgres:postgres@127.0.0.1:5432/glossary_test"
+          GLOSSARY_REQUIRE_POSTGRES_TESTS: "1"
         run: cargo test --manifest-path core/Cargo.toml
 
   core-itf-replay:

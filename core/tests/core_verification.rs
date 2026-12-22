@@ -569,11 +569,72 @@ fn merkle_receipt_verifies_offline_with_compact_proof_and_survives_sibling_erasu
         ),
         Err(ReceiptVerifyError::InvalidReceiptSignature)
     );
+
+    // Unauthorized receipt issuance must fail closed:
+    // `term_0001` (`ver_id == 2`) is only `SourceAnchored`, so `agent_regulated` cannot be issued a receipt for it!
+    let ReadOutcome::Served(served_01_analyst) = serve_term(&st, "agent_analyst", "term_0001")
+    else {
+        panic!("expected term_0001 to be served to analyst");
+    };
+    assert_eq!(
+        ReadReceipt::issue(
+            "tenant_acme",
+            &st,
+            &tree_ckpt_1,
+            CedarEngine::global_default(),
+            "agent_regulated",
+            Scope::team_a(),
+            std::slice::from_ref(&served_01_analyst),
+            1_798_000_123_456,
+            None,
+            &signing_key,
+        ),
+        Err(ReceiptVerifyError::UnauthorizedTermRead {
+            caller_id: "agent_regulated".to_string(),
+            term_id: "term_0001".to_string(),
+            ver_id: 2,
+        })
+    );
+
+    // Forged resolved_scope or unknown caller must also fail closed.
+    assert_eq!(
+        ReadReceipt::issue(
+            "tenant_acme",
+            &st,
+            &tree_ckpt_1,
+            CedarEngine::global_default(),
+            "ghost_caller",
+            Scope::Org,
+            std::slice::from_ref(&served_01_analyst),
+            1_798_000_123_456,
+            None,
+            &signing_key,
+        ),
+        Err(ReceiptVerifyError::UnauthorizedCaller {
+            caller_id: "ghost_caller".to_string(),
+        })
+    );
+    assert_eq!(
+        ReadReceipt::issue(
+            "tenant_acme",
+            &st,
+            &tree_ckpt_1,
+            CedarEngine::global_default(),
+            "agent_analyst",
+            Scope::team_a(),
+            std::slice::from_ref(&served_01_analyst),
+            1_798_000_123_456,
+            None,
+            &signing_key,
+        ),
+        Err(ReceiptVerifyError::InvalidResolvedScope)
+    );
 }
 
 #[test]
-fn storage_enforces_rls_fencing_crash_recovery_and_scoped_ciphertext_erasure() {
+fn storage_enforces_rls_fencing_policy_schedule_tail_integrity_and_scoped_ciphertext_erasure() {
     assert!(POSTGRES_TENANT_LOG_MIGRATION_SQL.contains("FORCE ROW LEVEL SECURITY"));
+    assert!(POSTGRES_TENANT_LOG_MIGRATION_SQL.contains("tenant_isolation_log_p0"));
     assert!(POSTGRES_TENANT_LOG_MIGRATION_SQL.contains("pg_advisory_xact_lock"));
 
     let store = MemoryTenantLogStore::new();
@@ -584,28 +645,73 @@ fn storage_enforces_rls_fencing_crash_recovery_and_scoped_ciphertext_erasure() {
             .unwrap();
     assert_eq!(w1_acme.lease_epoch(), 1);
 
-    // Propose v1 (`t_std`, `src_dbt`) and certify it, plus v2 (`t_crit`, `src_dbt`) left uncertified.
+    // Non-term commands (`ApplySchemaDiff`) must never accept unattributed `encrypted_payload`s.
+    assert_eq!(
+        w1_acme.execute(
+            "system_sync",
+            CmdOp::ApplySchemaDiff(BTreeSet::from(["col_1".to_string()])),
+            Some(b"stray_unattributed_ciphertext".to_vec()),
+        ),
+        Err(StorageError::UnattributedPayload {
+            action: "ApplySchemaDiff"
+        })
+    );
+
+    // Propose v1 (`t_std`, `src_dbt`) AND attach a payload on `RequestReview(1)` too!
     let e1 = w1_acme
         .execute(
             "system_sync",
             anchored_op("t_std", Scope::Org, 101, "col_1"),
-            Some(b"ciphertext_v1_term_key".to_vec()),
+            Some(b"ciphertext_v1_proposal".to_vec()),
         )
         .unwrap();
     let audit = SafeAuditEvent::from_log_entry("tenant_acme", &e1);
     assert_eq!(audit.action, "ProposeSourceAnchored");
 
     w1_acme
-        .execute("steward_a", CmdOp::RequestReview(1), None)
+        .execute(
+            "steward_a",
+            CmdOp::RequestReview(1),
+            Some(b"ciphertext_v1_review_note".to_vec()),
+        )
         .unwrap();
     w1_acme
         .execute("steward_a", CmdOp::SignCertification(1), None)
         .unwrap();
+
+    // Under default policy, `steward_a` can deprecate v1, and `steward_b` reinstates v1.
+    w1_acme
+        .execute("steward_a", CmdOp::DeprecateVersion(1), None)
+        .unwrap();
+    w1_acme
+        .execute("steward_b", CmdOp::ReinstateVersion(1), None)
+        .unwrap();
+
+    // Activate a tightened Cedar policy starting at the next sequence (`seq = 6`) forbidding `steward_a` from `DeprecateVersion`.
+    let tightened = format!(
+        "{}\nforbid(principal == Principal::\"steward_a\", action == Action::\"DeprecateVersion\", resource);",
+        glossary_core::policy::DEFAULT_CEDAR_POLICY
+    );
+    let bundle = w1_acme.activate_cedar_policy(&tightened).unwrap();
+    assert_eq!(bundle.effective_from_seq, 6);
+    assert_eq!(
+        w1_acme.execute("steward_a", CmdOp::DeprecateVersion(1), None),
+        Err(StorageError::Rejected(Rejection::Unauthorized))
+    );
+
+    // Propose uncertified v2 (`t_crit`, `src_dbt`) with payloads on BOTH `ProposeSourceAnchored` and `RequestReview(2)`.
     w1_acme
         .execute(
             "system_sync",
             anchored_op("t_crit", Scope::Org, 202, "col_2"),
             Some(b"ciphertext_v2_source_key".to_vec()),
+        )
+        .unwrap();
+    w1_acme
+        .execute(
+            "steward_b",
+            CmdOp::RequestReview(2),
+            Some(b"ciphertext_v2_review_note".to_vec()),
         )
         .unwrap();
 
@@ -616,21 +722,29 @@ fn storage_enforces_rls_fencing_crash_recovery_and_scoped_ciphertext_erasure() {
         Err(StorageError::RlsTenantViolation { .. })
     ));
 
-    // Failover: `w2` acquires lease for `tenant_acme` (replaying `w1`'s 4 log entries!) and deposes `w1`.
+    // Failover: `w2` acquires lease for `tenant_acme` (replaying `w1`'s 7 log entries across the policy upgrade!)
+    // and permanently deposes `w1`.
     let mut w2_acme =
         FencedTenantWriter::recover_and_acquire("tenant_acme", "w2", &init_st, store.clone())
             .unwrap();
     assert_eq!(w2_acme.lease_epoch(), 2);
-    assert_eq!(w2_acme.state().log_len, 4);
+    assert_eq!(w2_acme.state().log_len, 7);
 
-    // Deposed `w1` attempting to append is fenced out by the store!
-    assert!(matches!(
-        w1_acme.execute("steward_b", CmdOp::RequestReview(2), None),
-        Err(StorageError::FencedOut { .. })
-    ));
+    // Tightened Cedar policy persisted and remains enforced on `w2` after failover!
+    assert_eq!(
+        w2_acme.execute("steward_a", CmdOp::DeprecateVersion(1), None),
+        Err(StorageError::Rejected(Rejection::Unauthorized))
+    );
 
-    // Two-admin source erasure on `src_dbt` wipes v2's uncertified ciphertext, spares Certified v1's
-    // ciphertext, and leaves the hash chain 100% replayable!
+    // Deposed `w1` gets non-retryable `WriterDeposed` (distinct from retryable `HeadConflict`).
+    let deposed_err = w1_acme
+        .execute("steward_b", CmdOp::RejectVersion(2), None)
+        .unwrap_err();
+    assert!(matches!(deposed_err, StorageError::WriterDeposed { .. }));
+    assert!(!deposed_err.is_retryable());
+
+    // Two-admin source erasure on `src_dbt` wipes BOTH v2's proposal ciphertext AND v2's RequestReview ciphertext,
+    // while sparing Certified v1's proposal + RequestReview ciphertexts!
     w2_acme
         .execute(
             "admin_1",
@@ -650,11 +764,16 @@ fn storage_enforces_rls_fencing_crash_recovery_and_scoped_ciphertext_erasure() {
     let rows = store.read_log(&acme_session, "tenant_acme").unwrap();
     assert_eq!(
         rows[0].encrypted_payload.as_deref(),
-        Some(b"ciphertext_v1_term_key".as_slice())
+        Some(b"ciphertext_v1_proposal".as_slice())
     );
-    assert_eq!(rows[3].encrypted_payload, None);
+    assert_eq!(
+        rows[1].encrypted_payload.as_deref(),
+        Some(b"ciphertext_v1_review_note".as_slice())
+    );
+    assert_eq!(rows[5].encrypted_payload, None);
+    assert_eq!(rows[6].encrypted_payload, None);
 
-    // Full crash recovery after source erasure + term erasure still replays the hash chain cleanly!
+    // Two-admin term erasure on `t_std` wipes ALL remaining ciphertexts (including `RequestReview(1)`!).
     w2_acme
         .execute(
             "admin_1",
@@ -678,10 +797,19 @@ fn storage_enforces_rls_fencing_crash_recovery_and_scoped_ciphertext_erasure() {
     );
 
     let w3_recovered =
-        FencedTenantWriter::recover_and_acquire("tenant_acme", "w3", &init_st, store).unwrap();
+        FencedTenantWriter::recover_and_acquire("tenant_acme", "w3", &init_st, store.clone())
+            .unwrap();
     assert!(w3_recovered.state().erased_terms.contains("t_std"));
     assert!(w3_recovered.state().erased_sources.contains("src_dbt"));
     check_state_invariants(w3_recovered.state()).unwrap();
+
+    // Missing tail row relative to lease head must fail closed with `CorruptOrTruncatedLog`.
+    store.simulate_tail_truncation("tenant_acme");
+    let trunc_res = FencedTenantWriter::recover_and_acquire("tenant_acme", "w4", &init_st, store);
+    assert!(matches!(
+        trunc_res,
+        Err(StorageError::CorruptOrTruncatedLog { .. })
+    ));
 }
 
 // ---------------------------------------------------------------------------

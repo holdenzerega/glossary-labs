@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::policy::{CedarEngine, command_authorized};
+use crate::policy::{CedarEngine, CedarPolicySchedule, command_authorized};
 use crate::types::{
     ApprovalSig, BlastRadius, CmdOp, Command, CoreState, GENESIS_HASH, KeyStatus, LogBody,
     LogEntry, PayloadCommitment, PayloadOpt, PolicyState, Principal, ProposalParams, ReadOutcome,
@@ -746,11 +746,18 @@ pub fn serve_term_with_engine(
     }
 }
 
-/// Deterministic event-sourcing replay (`log_replays` in `spec/glossary_invariants.qnt`).
-///
-/// Verifies hash-chain integrity, monotonic sequence numbers and lease epochs, and rebuilds
-/// the full [`CoreState`] from `initial` and `entries` alone.
+/// Deterministic event-sourcing replay under the default Cedar policy (`log_replays` in `spec/glossary_invariants.qnt`).
 pub fn replay_log(initial: &CoreState, entries: &[LogEntry]) -> Result<CoreState, ReplayError> {
+    replay_log_with_schedule(initial, entries, &CedarPolicySchedule::default())
+}
+
+/// Deterministic event-sourcing replay evaluating each logged command under the historical
+/// [`CedarEngine`] that was in force at `entry.body.seq`.
+pub fn replay_log_with_schedule(
+    initial: &CoreState,
+    entries: &[LogEntry],
+    policy_schedule: &CedarPolicySchedule,
+) -> Result<CoreState, ReplayError> {
     let mut st = initial.clone();
     let mut prev_epoch = initial.lease_epoch;
 
@@ -794,10 +801,13 @@ pub fn replay_log(initial: &CoreState, entries: &[LogEntry]) -> Result<CoreState
             op: entry.body.op.clone(),
         };
 
+        let engine_at_seq = policy_schedule.engine_at_seq(entry.body.seq);
         let (next_st, replayed_entry) =
-            apply(&st, &cmd).map_err(|reason| ReplayError::CommandRejected {
-                seq: entry.body.seq,
-                reason,
+            apply_with_engine(&st, &cmd, engine_at_seq).map_err(|reason| {
+                ReplayError::CommandRejected {
+                    seq: entry.body.seq,
+                    reason,
+                }
             })?;
         if replayed_entry.body.payload_commitment != entry.body.payload_commitment
             || replayed_entry.entry_hash != entry.entry_hash

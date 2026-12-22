@@ -13,10 +13,11 @@ use std::collections::BTreeMap;
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use serde::{Deserialize, Serialize};
 
+use crate::kernel::serve_term_with_engine;
 use crate::policy::CedarEngine;
 use crate::types::{
-    CanonicalHasher, CoreState, Digest, GENESIS_HASH, PayloadOpt, Scope, ServedVersion, Tier,
-    VersionStatus,
+    CanonicalHasher, CoreState, Digest, GENESIS_HASH, PayloadOpt, ReadOutcome, Scope,
+    ServedVersion, Tier, VersionStatus,
 };
 
 /// Conformance label attached to `verify_sql` attestations (`docs/spec.md` line 185:
@@ -407,10 +408,23 @@ pub enum ReceiptVerifyError {
     InvalidConformanceLabel,
     #[error("served version {0} is missing from the snapshot Merkle tree")]
     MissingServedVersion(i64),
+    #[error("caller '{caller_id}' is unknown or revoked and cannot be issued a receipt")]
+    UnauthorizedCaller { caller_id: String },
+    #[error("caller '{caller_id}' is not authorized to read term '{term_id}' (ver_id {ver_id})")]
+    UnauthorizedTermRead {
+        caller_id: String,
+        term_id: String,
+        ver_id: i64,
+    },
+    #[error("resolved_scope in policy decision does not match caller home_scope or served scope")]
+    InvalidResolvedScope,
 }
 
 impl ReadReceipt {
     /// Construct and sign a [`ReadReceipt`] for one or more served term versions at the current snapshot.
+    ///
+    /// Fails closed if `caller_id` is unknown, revoked, or not authorized to read every entry in `served`
+    /// under `cedar` and `st` (`serve_term_with_engine`).
     #[allow(clippy::too_many_arguments)]
     pub fn issue(
         tenant_id: &str,
@@ -424,8 +438,37 @@ impl ReadReceipt {
         sql_conformance: Option<SqlConformanceAttestation>,
         signing_key: &SigningKey,
     ) -> Result<Self, ReceiptVerifyError> {
+        let Some(caller) = st.principals.get(caller_id) else {
+            return Err(ReceiptVerifyError::UnauthorizedCaller {
+                caller_id: caller_id.to_string(),
+            });
+        };
+        if st.policy.revoked.contains(caller_id) {
+            return Err(ReceiptVerifyError::UnauthorizedCaller {
+                caller_id: caller_id.to_string(),
+            });
+        }
+        let valid_scope = resolved_scope == caller.home_scope
+            || (served.len() == 1 && resolved_scope == served[0].scope);
+        if !valid_scope {
+            return Err(ReceiptVerifyError::InvalidResolvedScope);
+        }
+
         let mut term_proofs = Vec::with_capacity(served.len());
         for s in served {
+            let Some(ver) = st.versions.get(&s.ver_id) else {
+                return Err(ReceiptVerifyError::MissingServedVersion(s.ver_id));
+            };
+            match serve_term_with_engine(st, caller_id, &ver.term_id, cedar) {
+                ReadOutcome::Served(actual) if &actual == s => {}
+                _ => {
+                    return Err(ReceiptVerifyError::UnauthorizedTermRead {
+                        caller_id: caller_id.to_string(),
+                        term_id: ver.term_id.clone(),
+                        ver_id: s.ver_id,
+                    });
+                }
+            }
             let proof = tree
                 .prove_version(s.ver_id)
                 .ok_or(ReceiptVerifyError::MissingServedVersion(s.ver_id))?;

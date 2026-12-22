@@ -1,7 +1,7 @@
 //! Real Cedar policy evaluation (`cedar-policy`) for write authorization and read tier gating,
 //! plus the independent role-table cross-check from `spec/glossary_invariants.qnt`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::str::FromStr;
 use std::sync::LazyLock;
 
@@ -9,6 +9,7 @@ use cedar_policy::{
     Authorizer, Context, Decision, Entities, Entity, EntityId, EntityTypeName, EntityUid,
     PolicySet, Request, RestrictedExpression,
 };
+use serde::{Deserialize, Serialize};
 
 use crate::types::{CanonicalHasher, CmdOp, CoreState, Digest, PolicyState, Principal, Role, Tier};
 
@@ -64,6 +65,10 @@ impl CedarEngine {
 
     pub fn policy_source(&self) -> &str {
         &self.policy_source
+    }
+
+    pub fn source_hash(&self) -> Digest {
+        self.source_hash
     }
 
     /// Compute the deterministic commitment over both the compiled Cedar rules and dynamic [`PolicyState`].
@@ -231,4 +236,86 @@ pub fn command_authorized(before: &CoreState, actor_id: &str, op: &CmdOp) -> boo
         return false;
     };
     !before.policy.revoked.contains(actor_id) && role_permits_op(principal, op)
+}
+
+/// Persisted Cedar policy bundle activated at a specific log sequence threshold (`effective_from_seq`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CedarPolicyBundleRecord {
+    pub effective_from_seq: i64,
+    pub policy_source: String,
+    pub source_sha256: Digest,
+}
+
+/// Historical schedule of Cedar policy sets indexed by `effective_from_seq` (`>= 1`),
+/// allowing deterministic replay to evaluate each log entry under the exact Cedar policy
+/// that was in force at that log position (`docs/spec.md` § Trusted core -> Invariant 4).
+#[derive(Clone, Debug)]
+pub struct CedarPolicySchedule {
+    by_effective_seq: BTreeMap<i64, CedarEngine>,
+}
+
+impl Default for CedarPolicySchedule {
+    fn default() -> Self {
+        let mut by_effective_seq = BTreeMap::new();
+        by_effective_seq.insert(1, CedarEngine::global_default().clone());
+        Self { by_effective_seq }
+    }
+}
+
+impl CedarPolicySchedule {
+    /// Reconstruct a historical [`CedarPolicySchedule`] from persisted bundle records.
+    pub fn from_records(records: &[CedarPolicyBundleRecord]) -> Result<Self, PolicyError> {
+        let mut schedule = Self::default();
+        for rec in records {
+            if rec.effective_from_seq < 1 {
+                return Err(PolicyError::Evaluation(format!(
+                    "invalid effective_from_seq {} (must be >= 1)",
+                    rec.effective_from_seq
+                )));
+            }
+            let engine = CedarEngine::from_cedar_str(&rec.policy_source)?;
+            if engine.source_hash() != rec.source_sha256 {
+                return Err(PolicyError::Evaluation(format!(
+                    "Cedar policy bundle hash mismatch at effective_from_seq {}",
+                    rec.effective_from_seq
+                )));
+            }
+            schedule
+                .by_effective_seq
+                .insert(rec.effective_from_seq, engine);
+        }
+        Ok(schedule)
+    }
+
+    /// Activate a new compiled [`CedarEngine`] starting at `effective_from_seq` (`>= 1`).
+    pub fn activate_at_seq(
+        &mut self,
+        effective_from_seq: i64,
+        engine: CedarEngine,
+    ) -> CedarPolicyBundleRecord {
+        let rec = CedarPolicyBundleRecord {
+            effective_from_seq,
+            policy_source: engine.policy_source().to_string(),
+            source_sha256: engine.source_hash(),
+        };
+        self.by_effective_seq.insert(effective_from_seq, engine);
+        rec
+    }
+
+    /// Return the [`CedarEngine`] that was in force at 1-indexed log position `seq`.
+    pub fn engine_at_seq(&self, seq: i64) -> &CedarEngine {
+        self.by_effective_seq
+            .range(..=seq)
+            .next_back()
+            .map(|(_, eng)| eng)
+            .unwrap_or_else(|| CedarEngine::global_default())
+    }
+
+    /// Return the latest active [`CedarEngine`] for new commands and reads.
+    pub fn current_engine(&self) -> &CedarEngine {
+        self.by_effective_seq
+            .values()
+            .next_back()
+            .unwrap_or_else(|| CedarEngine::global_default())
+    }
 }
