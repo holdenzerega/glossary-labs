@@ -63,7 +63,10 @@ jobs:
                          AuthorizedTransitions ErasureIsFinal NoResurrection LogMonotonic \
                          CertifiedNotShadowed SingleCertifiedLineage TwoPersonErasure \
             --witnesses ReachesHighBlastCertified ReachesCertifiedSuperseded ReachesCertifiedDrifted \
-                        ReachesCertifiedErased ReachesCertifiedDeprecated ReachesSourceErased | tee /tmp/sim.log
+                        ReachesCertifiedErased ReachesCertifiedDeprecated ReachesSourceErased > /tmp/sim.log \
+            || { cat /tmp/sim.log; exit 1; }
+          grep 'was observed in' /tmp/sim.log
+          # Written to a file, not a pipe: quint exits before a pipe drains and drops the summary.
           # The traces only count if they reach the states the invariants are about.
           test "$(grep -c 'was observed in' /tmp/sim.log)" -eq 6
           if grep 'was observed in 0 trace' /tmp/sim.log; then exit 1; fi
