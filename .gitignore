@@ -10,3 +10,5 @@ dist/
 /out/
 _apalache-out/
 *.itf.json
+target/
+

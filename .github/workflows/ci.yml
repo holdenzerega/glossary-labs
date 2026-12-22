@@ -78,3 +78,60 @@ jobs:
         run: quint verify spec/glossary_verify.qnt --backend=tlc --invariant=AllInvariants
       - name: Check that the TLC bounds reach the interesting states
         run: spec/check_reachability.sh
+
+  core:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: core
+      - name: Format check
+        run: cargo fmt --manifest-path core/Cargo.toml --check
+      - name: Clippy lint check
+        run: cargo clippy --manifest-path core/Cargo.toml --all-targets -- -D warnings
+      - name: Unit, Cedar policy, Merkle receipt, RLS storage, and proptest suite
+        run: cargo test --manifest-path core/Cargo.toml
+
+  core-itf-replay:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - shard: 0
+            seed_base: "0x13579bdf2468ace0"
+          - shard: 1
+            seed_base: "0x3141592653589793"
+          - shard: 2
+            seed_base: "0x2718281828459045"
+          - shard: 3
+            seed_base: "0x9e3779b97f4a7c15"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: core
+      - uses: actions/cache@v4
+        with:
+          path: ~/.quint
+          key: quint-0.35.0-${{ runner.os }}
+      - run: npm install -g @informalsystems/quint@0.35.0
+      - name: Build release ITF replay driver
+        run: cargo build --release --manifest-path core/Cargo.toml --bin replay_itf
+      - name: Replay 2,500 Quint ITF traces against Rust core (10,000 total across 4 shards)
+        run: |
+          core/target/release/replay_itf quint \
+            --spec spec/glossary_model.qnt \
+            --traces 2500 \
+            --max-steps 20 \
+            --batch-size 325 \
+            --seed-base "${{ matrix.seed_base }}" \
+            --require-witnesses

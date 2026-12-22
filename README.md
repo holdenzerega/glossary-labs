@@ -6,9 +6,9 @@ definitions, executable metrics and business rules, served to any agent in under
 spec is [docs/spec.md](docs/spec.md) (synced with the
 [source doc](https://claude.ai/artifact/9t5XTPNjgSMPSdfANzUiJ7)).
 
-## What is here (week 1)
+## What is here (week 1–2)
 
-The spec's two parallel Week-1 tracks:
+The spec's parallel build tracks:
 
 1. **Snowflake and dbt conflict miner (`miner/`):** works zero-config on any
    company's dbt project and query history, ships optional starter ontology
@@ -19,18 +19,24 @@ The spec's two parallel Week-1 tracks:
    schema-epoch drift gating, Cedar authorization, two-person erasure, and
    writer lease fencing), verified in CI with `quint test`, 10,000 randomized
    traces, ITF trace generation, and exhaustive TLC model checking.
+3. **Rust trusted core (`core/`):** pure Rust `apply()` and `serve_term()`,
+   real `cedar-policy` authorization, SHA-256 Merkle checkpoints and
+   Ed25519-signed offline-verifiable receipts, partitioned Postgres 17
+   hash-chained log DDL with Row-Level Security and advisory-lock fencing, and
+   a CI driver replaying 10,000 Quint ITF traces per PR step-for-step.
 
 ```
 docs/spec.md                 build spec (horizontal platform + optional starter packs)
 spec/                        Quint formal spec, unit tests, and exhaustive TLC verifier (`spec/README.md`)
+core/                        Rust crate `glossary-core`, Cedar policies, Postgres DDL, ITF replay (`core/README.md`)
 miner/                       Python package `glossary-miner` (sqlglot + DuckDB + starter packs)
 fixtures/pc_warehouse/       deterministic fixture warehouse generator, dbt manifest, cohorts, query history
 examples/                    conflict reports generated from the fixture (CI checks they are current)
 ```
 
-Planned next: `core/` (pure Rust `apply()` replaying Quint ITF traces step-for-step
-over a Postgres per-tenant hash-chained log) and the Claude extractor for
-unmapped query-history aggregates.
+Planned next: regional Rust API & streamable-HTTP MCP serving gateway
+(`ground_question`, `lookup_term`, `verify_sql`, `report_gap`) and the Claude
+extractor for unmapped query-history aggregates.
 
 ## Quick start
 
