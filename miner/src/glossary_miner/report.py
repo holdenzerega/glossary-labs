@@ -152,6 +152,16 @@ def to_markdown(findings: list[TermFinding], cohort: Cohort, meta: dict[str, Any
         ]
         L += [f"- `{u.alias}` ({u.runs} runs)" for u in unmapped[:25]]
         L.append("")
+    if meta.get("dbt_skipped"):
+        L += [
+            "## Skipped dbt metrics",
+            "",
+            "These dbt metrics use constructs that cannot be evaluated on a single closed cohort and were skipped.",
+            "",
+        ]
+        for s in meta["dbt_skipped"]:
+            L.append(f"- `{s['unique_id']}` ({s['type']}): {s['reason']}")
+        L.append("")
     return "\n".join(L)
 
 

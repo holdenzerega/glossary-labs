@@ -75,6 +75,10 @@ def mine(
         "history_records": n_records,
         "history_fingerprints": n_fps,
         "dbt_metrics": len(dbt_vs),
+        "dbt_skipped": [
+            {"name": s.name, "unique_id": s.unique_id, "type": s.metric_type, "reason": s.reason}
+            for s in (dbt_manifest.skipped if dbt_manifest else [])
+        ],
         "variants": len(variants),
         "git_sha": git_sha,
         "pack": pack,
