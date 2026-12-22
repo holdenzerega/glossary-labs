@@ -28,6 +28,7 @@ module glossary_invariants {
       | ApproveSourceErasure(_) => admin
       | RevokePrincipal(_) => admin
       | SetAnalystDraftPolicy(_) => admin
+      | ActivatePolicyBundle(_) => admin
     }
   }
 
@@ -74,6 +75,16 @@ module glossary_invariants {
   pure def erasures_two_person(st: CoreState): bool =
     st.erased_terms.forall(t => two_admins_approved(st, st.pending_term_erasures, t))
       and st.erased_sources.forall(src => two_admins_approved(st, st.pending_source_erasures, src))
+
+  // The Cedar bundle in force is the one named by the latest activation in the log, or the initial
+  // one if there is none, so the rules can never change without a logged admin command.
+  pure def policy_bundle_logged(initial: CoreState, st: CoreState): bool =
+    st.head_hash.foldl(initial.policy.bundle_hash, (acc, b) =>
+      match b.op {
+        | ActivatePolicyBundle(h) => h
+        | _ => acc
+      }
+    ) == st.policy.bundle_hash
 
   // The log alone rebuilds the state: re-applying every logged operation from `initial` under its
   // recorded writer and lease yields the same entries, versions, keys and policy.

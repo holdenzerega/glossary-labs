@@ -1,0 +1,28 @@
+[package]
+name = "glossary-core"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+description = "Formally verified domain-agnostic trusted core, Cedar policy evaluator, Merkle receipts, and ITF trace replay driver for glossary-labs."
+license = "Apache-2.0"
+
+[lib]
+name = "glossary_core"
+path = "src/lib.rs"
+
+[[bin]]
+name = "replay_itf"
+path = "src/bin/replay_itf.rs"
+
+[dependencies]
+cedar-policy = { version = "4.16.0", default-features = false }
+ed25519-dalek = { version = "3.0.0", features = ["signature", "serde"] }
+hex = "0.4"
+postgres = { version = "0.19", features = ["with-serde_json-1"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+thiserror = "2.0"
+
+[dev-dependencies]
+proptest = "1.6"

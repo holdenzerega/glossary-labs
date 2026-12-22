@@ -70,8 +70,11 @@ module glossary_core {
   }
 
   // Cedar policy state evaluated inside the core on writes and at serving time on reads.
+  // `bundle_hash` commits to the Cedar rules in force; the rules themselves are not modelled, so
+  // `cedar_allows_op` is the default bundle and only who may replace it, and when, is checked.
   type PolicyState = {
     policy_epoch: int,
+    bundle_hash: int,
     revoked: Set[str],
     analyst_allows_draft: bool,
   }
@@ -103,6 +106,7 @@ module glossary_core {
     | ApproveSourceErasure(str)
     | RevokePrincipal(str)
     | SetAnalystDraftPolicy(bool)
+    | ActivatePolicyBundle(int)
 
   // Everything one log entry commits to: who wrote it, who asked for it, and the full operation
   // including its target. Operations carry only ids and salted payload commitments, never
@@ -227,6 +231,8 @@ module glossary_core {
         | RevokePrincipal(_) =>
           actor.is_human and actor.role == AdminRole
         | SetAnalystDraftPolicy(_) =>
+          actor.is_human and actor.role == AdminRole
+        | ActivatePolicyBundle(_) =>
           actor.is_human and actor.role == AdminRole
       }
     }
@@ -718,6 +724,21 @@ module glossary_core {
             }
             val st1 = { ...st, policy: next_policy }
             Accepted(append_log(st1, cmd, next_policy.policy_epoch))
+
+          // Replaces the Cedar bundle. This entry is judged under the old bundle; the new one is in
+          // force from the next entry on.
+          | ActivatePolicyBundle(bundle_hash) =>
+            if (bundle_hash < 0 or bundle_hash == st.policy.bundle_hash) {
+              Rejected({ reason: InvalidTransition, unchanged: st })
+            } else {
+              val next_policy: PolicyState = {
+                ...st.policy,
+                policy_epoch: st.policy.policy_epoch + 1,
+                bundle_hash: bundle_hash,
+              }
+              val st1 = { ...st, policy: next_policy }
+              Accepted(append_log(st1, cmd, next_policy.policy_epoch))
+            }
         }
       }
     }

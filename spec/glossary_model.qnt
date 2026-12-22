@@ -60,6 +60,7 @@ module glossary_model {
     principals: INITIAL_PRINCIPALS,
     policy: {
       policy_epoch: 1,
+      bundle_hash: 1,
       revoked: Set(),
       analyst_allows_draft: false,
     },
@@ -281,11 +282,13 @@ module glossary_model {
     nondet source_id = SOURCES.oneOf()
     nondet target = REVOCABLE_ACTORS.oneOf()
     nondet allow_draft = Set(true, false).oneOf()
+    nondet bundle_hash = Set(1, 2).oneOf()
     nondet op = Set(
       ApproveTermErasure(term_id),
       ApproveSourceErasure(source_id),
       RevokePrincipal(target),
-      SetAnalystDraftPolicy(allow_draft)
+      SetAnalystDraftPolicy(allow_draft),
+      ActivatePolicyBundle(bundle_hash)
     ).oneOf()
     record_apply(active_cmd(core, actor, op))
   }
@@ -505,6 +508,9 @@ module glossary_model {
   // 10. Term and source erasure both need two distinct human admins.
   val TwoPersonErasure: bool = erasures_two_person(core)
 
+  // 11. The Cedar bundle in force only changes through a logged admin command.
+  val PolicyBundleLogged: bool = policy_bundle_logged(INITIAL_STATE, core)
+
   // Combined safety invariant for `quint run` and `quint verify`.
   val AllInvariants: bool =
     UniqueCertified
@@ -517,6 +523,7 @@ module glossary_model {
       and CertifiedNotShadowed
       and SingleCertifiedLineage
       and TwoPersonErasure
+      and PolicyBundleLogged
 
   // -------------------------------------------------------------------------
   // Reachability witnesses: CI fails if any of these is never observed, because an invariant
@@ -539,4 +546,5 @@ module glossary_model {
   val ReachesCertifiedErased: bool = some_certified(ErasedStatus)
   val ReachesCertifiedDeprecated: bool = some_certified(DeprecatedStatus)
   val ReachesSourceErased: bool = core.erased_sources.size() > 0
+  val ReachesPolicyBundleActivated: bool = core.policy.bundle_hash != INITIAL_STATE.policy.bundle_hash
 }

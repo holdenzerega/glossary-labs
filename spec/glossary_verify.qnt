@@ -4,7 +4,7 @@
 // in CI (`quint verify spec/glossary_verify.qnt --backend=tlc --invariant=AllInvariants`).
 //
 // Imports the exact `glossary_core` pure kernel (`apply`, `serve_term`, `acquire_lease`)
-// and checks all ten safety invariants over every interleaving of a finite bounded
+// and checks all eleven safety invariants over every interleaving of a finite bounded
 // configuration (2 writers with failover, 3 stewards on 2 teams, 2 admins, 2 agents,
 // 1 system actor, StandardBlast + HighBlast terms, schema drift, and erasure).
 //
@@ -42,6 +42,7 @@ module glossary_verify {
     ),
     policy: {
       policy_epoch: 1,
+      bundle_hash: 1,
       revoked: Set(),
       analyst_allows_draft: false,
     },
@@ -296,7 +297,8 @@ module glossary_verify {
       ApplySchemaDiff(changed),
       ApproveTermErasure(term_id),
       ApproveSourceErasure(source_id),
-      RevokePrincipal(target)
+      RevokePrincipal(target),
+      ActivatePolicyBundle(2)
     ).oneOf()
     apply_bounded(active_cmd(core, actor, op)),
   }
@@ -423,6 +425,8 @@ module glossary_verify {
 
   val TwoPersonErasure: bool = erasures_two_person(core)
 
+  val PolicyBundleLogged: bool = policy_bundle_logged(INITIAL_STATE, core)
+
   // Every seed command was accepted, so each seed really is the state its comment describes.
   val SeedsApply: bool = SEEDS.forall(seed => run_commands(seed).log_len == seed.length())
 
@@ -437,6 +441,7 @@ module glossary_verify {
       and CertifiedNotShadowed
       and SingleCertifiedLineage
       and TwoPersonErasure
+      and PolicyBundleLogged
       and SeedsApply
 
   // -------------------------------------------------------------------------
@@ -464,4 +469,5 @@ module glossary_verify {
       not(core.term_blast.get(v.term_id) == HighBlast and v.tier == CertifiedTier and v.status == DriftedStatus)
     })
   val NeverSourceErased: bool = core.erased_sources.size() == 0
+  val NeverPolicyBundleActivated: bool = core.policy.bundle_hash == INITIAL_STATE.policy.bundle_hash
 }
